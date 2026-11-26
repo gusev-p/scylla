@@ -2387,7 +2387,7 @@ To start the scylla server proper, simply invoke as: scylla server (or just scyl
                     db.invoke_on_all(&replica::database::flush_all_memtables).get();
                     supervisor::notify("replaying commit log - removing old commitlog segments");
 
-                    auto groups = db::commitlog::split_segments_for_delete(std::move(paths), smp::count);
+                    auto groups = db::commitlog::split_segments_for_delete(std::move(paths));
                     db.invoke_on_all([&groups](auto& db) {
                         return db.commitlog()->delete_segments(groups[this_shard_id()]);
                     }).get();

@@ -600,21 +600,18 @@ SEASTAR_TEST_CASE(test_commitlog_split_segments_for_delete) {
         paths.push_back("/dir/" + commitlog::descriptor(id, commitlog::descriptor::FILENAME_PREFIX).filename());
         origin[paths.back()] = shard;
     }
-    paths.push_back("/dir/not-a-segment");
 
-    for (unsigned shards : {1, 2, 4, 5}) {
-        auto groups = commitlog::split_segments_for_delete(paths, shards);
-        BOOST_REQUIRE_EQUAL(groups.size(), shards);
-        size_t total = 0;
-        for (unsigned g = 0; g < shards; ++g) {
-            total += groups[g].size();
-            for (auto& p : groups[g]) {
-                auto it = origin.find(p);
-                BOOST_REQUIRE_EQUAL(it == origin.end() ? 0 : it->second % shards, g);
-            }
+    auto shards = this_smp_shard_count();
+    auto groups = commitlog::split_segments_for_delete(paths);
+    BOOST_REQUIRE_EQUAL(groups.size(), shards);
+    size_t total = 0;
+    for (unsigned g = 0; g < shards; ++g) {
+        total += groups[g].size();
+        for (auto& p : groups[g]) {
+            BOOST_REQUIRE_EQUAL(origin.at(p) % shards, g);
         }
-        BOOST_REQUIRE_EQUAL(total, paths.size());
     }
+    BOOST_REQUIRE_EQUAL(total, paths.size());
     co_return;
 }
 
