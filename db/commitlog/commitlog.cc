@@ -317,7 +317,11 @@ public:
         named_file(named_file&&) = default;
 
         future<> open(open_flags, file_open_options, std::optional<uint64_t> size_in = std::nullopt) noexcept;
+        // Renames the file and syncs its directory.
         future<> rename(std::string_view to);
+        // Renames the file only. The rename is not durable until the caller
+        // syncs the directory.
+        future<> rename_no_sync(std::string_view to);
 
         // NOT overrides. Nothing virtual. Will rely on exact type
         template <typename CharType>
@@ -379,10 +383,16 @@ public:
     // The slots of the segment files from before start for which
     // delete_segments() was not called yet.
     std::unordered_map<segment_id_type, segment_slot*> _replay_slots;
-    // Set when a file failed to be deleted or recycled after it was removed
-    // or renamed. Whether that change is durable is not known, so no file is
-    // disposed of any more.
-    std::exception_ptr _dispose_error;
+    // Set when the directory sync that follows the removal or the rename of a
+    // segment file fails. Whether that change is on disk is then not known,
+    // and a later sync cannot tell: it may succeed without having written
+    // it. After a failed write-back Linux may mark the pages clean
+    // (https://lwn.net/Articles/752063/), and it reports the error only to
+    // the file descriptors that were open at the time
+    // (https://man7.org/linux/man-pages/man2/fsync.2.html, EIO).
+    // So no file is disposed of any more: a newer file must not go while an
+    // older one may come back.
+    std::exception_ptr _sync_error;
     // The error of the last disposal round, null if it disposed of every file
     // that no older one held back.
     std::exception_ptr _last_round_error;
@@ -619,14 +629,17 @@ future<> db::commitlog::segment_manager::named_file::open(open_flags flags, file
     assign(std::move(f), existing_size);
 }
 
-future<> db::commitlog::segment_manager::named_file::rename(std::string_view to) {
+future<> db::commitlog::segment_manager::named_file::rename_no_sync(std::string_view to) {
     SCYLLA_ASSERT(!*this);
+    auto s = sstring(to);
+    co_await seastar::rename_file(_name, s);
+    _name = std::move(s);
+}
+
+future<> db::commitlog::segment_manager::named_file::rename(std::string_view to) {
     try {
-        auto s = sstring(to);
-        auto dir = std::filesystem::path(to).parent_path();
-        co_await seastar::rename_file(_name, s);
-        _name = std::move(s);
-        co_await seastar::sync_directory(dir.string());
+        co_await rename_no_sync(to);
+        co_await seastar::sync_directory(std::filesystem::path(to).parent_path().string());
     } catch (...) {
         commit_error_handler(std::current_exception());
         throw;
@@ -2785,7 +2798,7 @@ future<> db::commitlog::segment_manager::wait_for_pending_deletes() {
         auto f = std::exchange(_pending_deletes, p.get_future());
         co_await std::move(f);
         p.set_value();
-        if (auto ep = _dispose_error ? _dispose_error : _last_round_error) {
+        if (auto ep = _sync_error ? _sync_error : _last_round_error) {
             co_await coroutine::return_exception_ptr(std::move(ep));
         }
         co_return;
@@ -3100,8 +3113,8 @@ future<std::exception_ptr> db::commitlog::segment_manager::dispose_files() {
             deleting_done.set_value();
         });
 
-        if (_dispose_error) {
-            co_return _dispose_error;
+        if (_sync_error) {
+            co_return _sync_error;
         }
 
         std::exception_ptr recycle_error;
@@ -3159,72 +3172,75 @@ future<std::exception_ptr> db::commitlog::segment_manager::dispose_files() {
                 continue;
             }
 
-            // Set once the file may have been renamed or removed.
-            bool changed = false;
+            // Nothing is changed on disk yet, so the next round retries the
+            // file.
             try {
                 if (exts && !exts->commitlog_file_extensions().empty()) {
                     for (auto& ext : exts->commitlog_file_extensions()) {
                         co_await ext->before_delete(f.name());
                     }
                 }
-
-                auto usage = totals.total_size_on_disk;
-                auto next_usage = usage - size;
-
-                if (next_usage <= max_disk_size && mode != dispose_mode::ForceDelete) {
-                    descriptor d(next_id(), "Recycled-" + cfg.fname_prefix);
-                    auto dst = this->filename(d);
-
-                    clogger.debug("Recycling segment file {} -> {}", f.name(), dst);
-                    // must rename the file since we must ensure the
-                    // data is not replayed. Changing the name will
-                    // cause header ID to be invalid in the file -> ignored
-                    try {
-                        co_await f.rename(dst);
-                        auto b = _recycled_segments.push(std::move(f));
-                        SCYLLA_ASSERT(b); // we set this to max_size_t so...
-                        pop(slot);
-                        continue;
-                    } catch (...) {
-                        // The file was renamed, but the directory sync failed.
-                        if (f.name() == dst) {
-                            changed = true;
-                            throw;
-                        }
-                        clogger.error("Could not recycle segment {}: {:t}", f.name(), std::current_exception());
-                        recycle_error = std::current_exception();
-                        // fallthrough
-                    }
-                }
-
-                clogger.debug("Deleting segment file {}", f.name());
-                // last resort.
-                try {
-                    co_await f.remove_file();
-                } catch (const std::system_error& e) {
-                    // A failed unlink leaves the file in place, unless it failed
-                    // on an I/O error, after which the file's state is unknown.
-                    changed = e.code() == std::error_code(EIO, std::system_category());
-                    throw;
-                } catch (...) {
-                    changed = true;
-                    throw;
-                }
-                changed = true;
-                totals.total_size_on_disk -= size;
-                // make the removal durable before disposing of any newer segment.
-                co_await seastar::sync_directory(cfg.commit_log_location);
             } catch (...) {
                 delete_error = std::current_exception();
-                if (changed) {
-                    // A later directory sync may succeed without making this
-                    // change durable, so the files after this one may not go.
-                    clogger.error("Could not delete segment {}, no segment file will be deleted any more: {:t}", f.name(), delete_error);
-                    _dispose_error = delete_error;
-                } else {
-                    clogger.error("Could not delete segment {}, will retry: {:t}", f.name(), delete_error);
-                }
+                clogger.error("Could not delete segment {}, will retry: {:t}", f.name(), delete_error);
                 break;
+            }
+
+            auto usage = totals.total_size_on_disk;
+            auto next_usage = usage - size;
+
+            bool recycled = false;
+            if (next_usage <= max_disk_size && mode != dispose_mode::ForceDelete) {
+                descriptor d(next_id(), "Recycled-" + cfg.fname_prefix);
+                auto dst = this->filename(d);
+
+                clogger.debug("Recycling segment file {} -> {}", f.name(), dst);
+                // must rename the file since we must ensure the
+                // data is not replayed. Changing the name will
+                // cause header ID to be invalid in the file -> ignored
+                try {
+                    co_await f.rename_no_sync(dst);
+                    recycled = true;
+                } catch (...) {
+                    // The file is deleted instead.
+                    clogger.error("Could not recycle segment {}: {:t}", f.name(), std::current_exception());
+                    recycle_error = std::current_exception();
+                }
+            }
+
+            if (!recycled) {
+                clogger.debug("Deleting segment file {}", f.name());
+                try {
+                    co_await f.remove_file();
+                } catch (...) {
+                    // The file is still there: POSIX says of a failed unlink()
+                    // that "the named file shall not be changed"
+                    // (https://pubs.opengroup.org/onlinepubs/9699919799/functions/unlink.html).
+                    // The next round retries it. Should the file be gone after
+                    // all, that round's unlink() fails with ENOENT, which
+                    // remove_file() takes for removed, and the directory sync
+                    // below tells whether the removal is on disk.
+                    delete_error = std::current_exception();
+                    clogger.error("Could not delete segment {}, will retry: {:t}", f.name(), delete_error);
+                    break;
+                }
+                totals.total_size_on_disk -= size;
+            }
+
+            // The file is renamed or removed. That has to be on disk before
+            // any newer file goes.
+            try {
+                co_await seastar::sync_directory(cfg.commit_log_location);
+            } catch (...) {
+                delete_error = _sync_error = std::current_exception();
+                clogger.error("Could not sync the directory after disposing of segment {}, no segment file will be deleted any more: {:t}",
+                        f.name(), delete_error);
+                break;
+            }
+
+            if (recycled) {
+                auto b = _recycled_segments.push(std::move(f));
+                SCYLLA_ASSERT(b); // we set this to max_size_t so...
             }
             pop(slot);
         }
@@ -3247,8 +3263,8 @@ future<std::exception_ptr> db::commitlog::segment_manager::dispose_files() {
 
 future<> db::commitlog::segment_manager::do_pending_deletes() {
     if (auto ep = co_await dispose_files()) {
-        // Isolates the node on an I/O error. A file that failed before it was
-        // changed stays queued for the next round.
+        // Isolates the node on an I/O error. A file that could not be removed,
+        // or whose before_delete() failed, stays queued for the next round.
         try {
             commit_error_handler(std::move(ep));
         } catch (...) {
