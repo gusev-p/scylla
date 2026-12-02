@@ -1090,9 +1090,9 @@ SEASTAR_TEST_CASE(test_replay_buffer_destructor_detaches_unclaimed_records) {
     });
 }
 
-// Test: discard_groups() releases the records of the groups it drops, unlike stop(),
+// Test: discard_replay_data() releases the records no group has taken, unlike stop(),
 // so a group that never starts does not pin its segments until shutdown.
-SEASTAR_TEST_CASE(test_replay_buffer_discard_groups_frees_the_segments) {
+SEASTAR_TEST_CASE(test_replay_buffer_discard_replay_data_frees_the_segments) {
     commitlog::config cfg;
     cfg.commitlog_segment_size_in_mb = 1;
     return cl_test(std::move(cfg), [](commitlog& log) -> future<> {
@@ -1118,11 +1118,7 @@ SEASTAR_TEST_CASE(test_replay_buffer_discard_groups_frees_the_segments) {
         db::raft_commitlog_replay_buffer buffer;
         raft_replay_buffer_tester::seed(buffer, gid, std::move(data));
 
-        // A group the predicate keeps holds its segments.
-        buffer.discard_groups([] (raft::group_id) { return false; });
-        BOOST_REQUIRE_EQUAL(log.get_num_dirty_segments(), dirty);
-
-        buffer.discard_groups([&] (raft::group_id id) { return id == gid; });
+        buffer.discard_replay_data();
         BOOST_REQUIRE_EQUAL(log.get_num_dirty_segments(), 0);
         BOOST_REQUIRE(buffer.take_replayed_group_entries(gid).records.empty());
 
@@ -1175,7 +1171,7 @@ SEASTAR_TEST_CASE(test_raft_commitlog_release_all_frees_the_segments) {
 }
 
 // Test: destroying a group without release_all() detaches its references, so the
-// segments stay dirty (the shutdown path, log_disposition::keep). Pairs with the
+// segments stay dirty (the shutdown path, group_deletion_reason::node_shutdown). Pairs with the
 // test above: each test alone passes if both paths behave the same.
 SEASTAR_TEST_CASE(test_raft_commitlog_destructor_detaches_the_segments) {
     commitlog::config cfg;

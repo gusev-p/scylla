@@ -152,8 +152,6 @@ class groups_manager : public peering_sharded_service<groups_manager> {
     // try_acquire_server(), acquire_server(), or from a control operation.
     struct raft_group_state : public boost::intrusive::list_base_hook<boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
         bool has_tablet = false;
-        // Of the group's tablet; once it is dropped, the teardown erases the group's row.
-        table_id table;
         lw_shared_ptr<gate> gate = nullptr;
         raft::server* server = nullptr;
         // Of the table of this tablet; expires when the table is dropped.
@@ -197,11 +195,6 @@ class groups_manager : public peering_sharded_service<groups_manager> {
     db::raft_commitlog_replay_buffer& _raft_replay_buffer;
     raft_resize_tracker& _resize_tracker;
     std::unordered_map<raft::group_id, raft_group_state> _raft_groups = {};
-    // Groups not hosted here whose row waits for cleanup_group(), with their tables: added by
-    // a teardown, and at boot by erase_rows_of_gone_groups(). update() erases the row if the
-    // table is dropped first.
-    std::unordered_map<raft::group_id, table_id> _awaiting_cleanup;
-    gate _background_erases;
     // Keyed by keyspace and table name, which is what the series are labelled
     // with, so that two entries can never register colliding series.
     using table_metrics_map = std::unordered_map<std::pair<sstring, sstring>, table_metrics, utils::tuple_hash>;
@@ -226,6 +219,7 @@ class groups_manager : public peering_sharded_service<groups_manager> {
     future<> start_raft_group(locator::global_tablet_id tablet,
         raft::group_id group_id,
         locator::token_metadata_ptr tm,
+        replayed_data_per_group replayed_data,
         lw_shared_ptr<raft::server_stats> server_stats,
         lw_shared_ptr<raft_rpc::stats> rpc_stats,
         lw_shared_ptr<state_machine_stats> apply_stats,
@@ -247,24 +241,27 @@ class groups_manager : public peering_sharded_service<groups_manager> {
     future<> wait_for_first_leader(locator::global_tablet_id tablet, raft::group_id group_id,
         raft_group_state& state, gate& g);
 
-    // What becomes of a group's commitlog segment references when its server goes
-    // away: keep at shutdown so replay can recover the log, release for a group
-    // destroyed deliberately.
-    enum class log_disposition { keep, release };
+    // Why a group's raft server is deleted. The reason decides what becomes of what the
+    // shard persists about the group: its commitlog segment references and its row in
+    // system.raft_groups.
+    //  - tablet_left: the shard stopped hosting the group. Its tablet left the shard, or
+    //    is gone altogether: its resize replaced the group, or its table was dropped. The
+    //    references are dropped and the row is erased, so that a tablet which returns to
+    //    this shard later starts the group from scratch.
+    //  - node_shutdown: both are kept. Replay recovers the log, and the next start of the
+    //    node continues the group.
+    enum class group_deletion_reason { tablet_left, node_shutdown };
 
-    // If `clean_up`, also does what cleanup_group() does for a migrated tablet, erasing the
-    // group's persisted raft state, for a resizing parent which the tablet map dropped: its
-    // tablet has no cleanup stage. Only valid with log_disposition::release. A group whose
-    // table is dropped by the end of the teardown is cleaned up regardless.
     void schedule_raft_group_deletion(raft::group_id group_id, raft_group_state& group_state,
-        log_disposition disposition, bool clean_up = false);
+        group_deletion_reason reason);
 
-    void schedule_raft_groups_deletion(bool all, log_disposition disposition);
+    // Deletes every group at node_shutdown, and the groups update() found no tablet for
+    // at tablet_left.
+    void schedule_raft_groups_deletion(group_deletion_reason reason);
 
-    // Erases this shard's rows of the groups gone from tablet metadata, which a crash
-    // between their teardown and its erase leaves behind. Adds the rows of the groups
-    // still in it but not started here to _awaiting_cleanup.
-    future<> erase_rows_of_gone_groups();
+    // Erases every row of this shard in system.raft_groups whose group is not in
+    // _raft_groups. Called by start() after the first update().
+    future<> erase_unhosted_rows();
 
     // Queues a start or deletion of the group's raft::server behind the
     // previous one; at most one control operation runs per group. `op` is
@@ -368,7 +365,9 @@ public:
     future<raft_server> acquire_server(table_id table_id, raft::group_id group_id, abort_source& as);
 
     // Called during node boot. Starts all raft::server instances corresponding
-    // to the latest group0 state in the background.
+    // to the latest group0 state in the background. Discards the replayed commitlog
+    // entries and erases the system.raft_groups rows of every other group, and
+    // returns when the rows are erased.
     future<> start();
 
     // Stops the groups of every shard, from any shard: unregisters the RPC handlers
@@ -388,17 +387,18 @@ public:
 
     future<> wait_for_groups_to_start(lowres_clock::time_point timeout);
 
-    // Called by tablet cleanup, the point at which a replica has definitively left the
-    // group, before the tablet's storage is removed.
+    // Called by tablet cleanup before the tablet's storage is removed.
     //
-    // Waits for the teardown of the group's raft server, which update() scheduled when
-    // the stage that ended this replica's hosting was published, and then deletes
-    // everything this shard persists about the group, so that a tablet migrated back
-    // here later rejoins the group with no history of its previous membership.
+    // Waits for the deletion of the group, which update() scheduled when the stage that
+    // ended this replica's hosting was published. When it returns, the group's raft
+    // server is destroyed and its row in system.raft_groups is erased. Changes nothing
+    // itself. A group which is not in _raft_groups is deleted already: start() has
+    // erased the rows of the groups it did not start, and a deletion removes the group
+    // from _raft_groups after it has erased the row.
     //
-    // Idempotent. A group whose raft server is running and not being deleted is an
-    // internal error: the caller has checked that the stage ended the hosting.
-    future<> cleanup_group(locator::global_tablet_id tablet, raft::group_id group_id);
+    // A group whose raft server is running and not being deleted is an internal error:
+    // the caller has checked that the stage ended the hosting.
+    future<> wait_for_group_deletion(raft::group_id group_id);
 
     // Sends an RPC to every host that holds a tablet replica of the given table, asking it to wait
     // until the raft groups for those tablets are started and ready to serve queries.
