@@ -2415,9 +2415,6 @@ std::unique_ptr<prepared_statement> select_statement::prepare(data_dictionary::d
         if (_parameters->is_prune_materialized_view()) {
             throw exceptions::invalid_request_exception("PRUNE MATERIALIZED VIEW is not supported on strongly consistent tables");
         }
-        if (!group_by_cell_indices->empty()) {
-            throw exceptions::invalid_request_exception("Strongly consistent queries don't support GROUP BY");
-        }
         stmt = ::make_shared<strong_consistency::select_statement>(
                 schema,
                 ctx.bound_variables_size(),

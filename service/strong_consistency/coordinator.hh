@@ -23,6 +23,12 @@ class gossiper;
 
 }
 
+namespace replica {
+
+class querier;
+
+}
+
 namespace service::strong_consistency {
 
 class groups_manager;
@@ -132,6 +138,13 @@ public:
         std::optional<locator::tablet_routing_info_v2> routing_info;
     };
     using query_result_type = value_or_redirect<query_result>;
+    // saved_querier lets a read return its result in several pages, all read from one
+    // snapshot of the partition. The first page, called with an empty *saved_querier, runs
+    // the read like any other: it may redirect, and a linearizable read runs the read
+    // barrier. Its local read leaves the querier in *saved_querier. A later page, called
+    // with that querier, only continues the local read, as the snapshot it reads already
+    // satisfies the first page's barrier. See replica::database::query() for what the
+    // caller owes the querier.
     future<query_result_type> query(schema_ptr schema,
         const query::read_command& cmd,
         const dht::partition_range_vector& ranges,
@@ -139,7 +152,8 @@ public:
         tracing::trace_state_ptr trace_state,
         timeout_clock::time_point timeout,
         abort_source& as,
-        std::optional<locator::tablet_version_block> tablet_version_block);
+        std::optional<locator::tablet_version_block> tablet_version_block,
+        std::optional<replica::querier>* saved_querier = nullptr);
 
     // Sends an RPC to every host that holds a tablet replica of the given table, asking it to wait
     // until the raft groups for those tablets are started and ready to serve queries.

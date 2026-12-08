@@ -2170,9 +2170,18 @@ public:
             db::per_partition_rate_limit::account_and_enforce account_and_enforce_info,
             db::operation_type op_type);
 
+    // saved_querier: when null, a paged read keeps the querier for its next page in the
+    // querier cache, under cmd.query_uuid. When not null, the caller keeps it: the read
+    // continues the querier in *saved_querier, or creates one there, and leaves it there for
+    // the next page, or leaves it empty when the read fails or reaches the end of the data.
+    // Unlike the cache, which may evict a querier between pages, this lets every page read
+    // the same snapshot. The caller must close a querier left in *saved_querier, and hold
+    // the table's read_in_progress() while it lives: a table drop waits for pending reads
+    // and then evicts the cached queriers, and can't see this one.
     future<std::tuple<lw_shared_ptr<query::result>, cache_temperature>> query(schema_ptr query_schema, const query::read_command& cmd, query::result_options opts,
                                                                   const dht::partition_range_vector& ranges, tracing::trace_state_ptr trace_state,
-                                                                  db::timeout_clock::time_point timeout, db::per_partition_rate_limit::info rate_limit_info = std::monostate{});
+                                                                  db::timeout_clock::time_point timeout, db::per_partition_rate_limit::info rate_limit_info = std::monostate{},
+                                                                  std::optional<querier>* saved_querier = nullptr);
     future<std::tuple<reconcilable_result, cache_temperature>> query_mutations(schema_ptr query_schema, const query::read_command& cmd, const dht::partition_range& range,
                                                 tracing::trace_state_ptr trace_state, db::timeout_clock::time_point timeout, bool tombstone_gc_enabled = true);
     // Apply the mutation atomically.

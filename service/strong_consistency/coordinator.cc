@@ -29,6 +29,8 @@
 #include <fmt/ranges.h>
 #include <fmt/std.h>
 
+#include <seastar/coroutine/try_future.hh>
+
 #include <algorithm>
 
 namespace service::strong_consistency {
@@ -806,7 +808,8 @@ auto coordinator::query(schema_ptr schema,
         tracing::trace_state_ptr trace_state,
         timeout_clock::time_point timeout,
         abort_source& as,
-        std::optional<locator::tablet_version_block> tablet_version_block
+        std::optional<locator::tablet_version_block> tablet_version_block,
+        std::optional<replica::querier>* saved_querier
     ) -> future<query_result_type>
 {
     // The statement accepts only QUORUM/LOCAL_QUORUM and ONE/LOCAL_ONE.
@@ -883,6 +886,32 @@ auto coordinator::query(schema_ptr schema,
             return ex;
         }
     };
+
+    auto query_locally = [&] () -> future<lw_shared_ptr<query::result>> {
+        // The local query can succeed even if its deadline has already passed.
+        if (auto ex = check_aborted(aoe, timeout)) {
+            co_await coroutine::return_exception_ptr(filter_error(std::move(ex)));
+        }
+
+        auto query_future = co_await coroutine::as_future(_db.query(schema, cmd,
+            query::result_options::only_result(), ranges, trace_state, timeout, std::monostate{}, saved_querier));
+
+        if (query_future.failed()) {
+            co_await coroutine::return_exception_ptr(filter_error(std::move(query_future).get_exception()));
+        }
+
+        auto [result, cache_temp] = std::move(query_future).get();
+        tracing::trace(trace_state, "The local query completed");
+        co_return std::move(result);
+    };
+
+    if (saved_querier && *saved_querier) {
+        // A later page of a paged read. The read is timed by its first page.
+        mark_read_latency.cancel();
+        co_return query_result{
+            .result = co_await coroutine::try_future(query_locally()),
+        };
+    }
 
     auto op_result_future = co_await coroutine::as_future(create_operation_ctx(
         *schema,
@@ -970,21 +999,8 @@ auto coordinator::query(schema_ptr schema,
         tracing::trace(trace_state, "The read barrier on raft group {} completed", op.replicas.group_id());
     }
 
-    // The local query can succeed even if its deadline has already passed.
-    if (auto ex = check_aborted(aoe, timeout)) {
-        co_await coroutine::return_exception_ptr(filter_error(std::move(ex)));
-    }
-
     // We're either a raft leader or it's a non-linearizable read. In both cases we can directly execute the read on this replica.
-    auto query_future = co_await coroutine::as_future(_db.query(schema, cmd,
-        query::result_options::only_result(), ranges, trace_state, timeout));
-
-    if (query_future.failed()) {
-        co_await coroutine::return_exception_ptr(filter_error(std::move(query_future).get_exception()));
-    }
-
-    auto [result, cache_temp] = std::move(query_future).get();
-    tracing::trace(trace_state, "The local query completed");
+    auto result = co_await coroutine::try_future(query_locally());
 
     // A linearizable read names this node as the leader: begin_read() found it to be the
     // leader, and it is in the serving set. A non-linearizable read knows only the leader

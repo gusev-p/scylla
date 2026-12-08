@@ -667,21 +667,6 @@ def test_mixed_keyspace_batch_on_sc_table(cql, sc_keyspace, test_keyspace):
             assert list(cql.execute(f"SELECT pk, v FROM {ec_table} WHERE pk = 1")) == []
 
 
-def test_group_by_on_sc_table(cql, sc_keyspace):
-    """
-    GROUP BY is rejected on strongly consistent SELECTs. The strongly
-    consistent read path builds its result set without the grouping
-    indices, so an aggregate over GROUP BY would return one global row
-    instead of one row per group.
-    """
-    with new_test_table(cql, sc_keyspace, "pk int, ck int, v int, PRIMARY KEY (pk, ck)") as table:
-        for ck in (1, 2, 3):
-            cql.execute(f"INSERT INTO {table} (pk, ck, v) VALUES (1, {ck}, {ck})")
-
-        with pytest.raises(InvalidRequest, match="Strongly consistent queries don't support GROUP BY"):
-            cql.execute(f"SELECT ck, count(v) FROM {table} WHERE pk = 1 GROUP BY pk, ck")
-
-
 def test_prune_materialized_view_on_sc_table(cql, sc_keyspace, test_keyspace):
     """
     PRUNE MATERIALIZED VIEW is rejected on strongly consistent tables.
@@ -892,15 +877,15 @@ def test_coordinator_metrics_per_scheduling_group(cql, sc_keyspace):
 # tables - clustering slices, limits, ordering, DISTINCT, static columns,
 # aggregates, filtering and paging.
 #
-# A strongly consistent SELECT does not go through storage_proxy and the
-# query pagers. It builds its read_command by hand in
-# cql3/statements/strong_consistency/select_statement.cc and runs it as one
-# local query. So everything the regular path gets from the pagers - paging
-# itself, the internal paging of aggregates and of filtering queries - has to
-# be checked separately here. The slice itself is built by code shared with
-# the regular path, so the cases below aim at what the strongly consistent
-# path sets on its own: the row and partition limits, the result size limit,
-# and the absence of paging.
+# A strongly consistent SELECT does not go through storage_proxy. It builds
+# its read_command by hand in
+# cql3/statements/strong_consistency/select_statement.cc. A plain read runs
+# as one local query. A read that filters or aggregates pages through the
+# partition with the query pagers, but every page continues one querier, and
+# the client gets the whole result at once. The slice itself is built by code
+# shared with the regular path, so the cases below aim at what the strongly
+# consistent path sets on its own: the row and partition limits, the result
+# size limit, and the absence of paging.
 #
 # The expected result of every query is what the same query returns from an
 # eventually consistent table holding the same data. The read path of such a
@@ -942,15 +927,6 @@ def assert_same_result(cql, tables, query, **kwargs):
     assert select(cql, query, sc_table, **kwargs) == expected
 
 
-# Filtering is done by the coordinator after the replica has applied the row
-# limit, which is why the regular path pages internally through a filtering
-# query rather than passing its LIMIT down to the replica. The strongly
-# consistent path passes it down, so the replica returns the first LIMIT rows
-# of the partition and the filter drops the ones that don't match.
-limit_before_filter = pytest.mark.xfail(strict=True, raises=AssertionError,
-    reason="SCYLLADB-5429: strongly consistent read applies LIMIT on the replica, before ALLOW FILTERING drops rows")
-
-
 @pytest.mark.parametrize("query", [
     # Clustering slices.
     "SELECT * FROM {table} WHERE pk = 1",
@@ -980,12 +956,27 @@ limit_before_filter = pytest.mark.xfail(strict=True, raises=AssertionError,
     "SELECT ck, v FROM {table} WHERE pk = 1 AND v = 3 ALLOW FILTERING",
     "SELECT ck, v FROM {table} WHERE pk = 1 AND v = 3 ORDER BY ck DESC ALLOW FILTERING",
     "SELECT count(*) FROM {table} WHERE pk = 1 AND v = 3 ALLOW FILTERING",
-    pytest.param("SELECT ck, v FROM {table} WHERE pk = 1 AND v = 3 LIMIT 2 ALLOW FILTERING",
-                 marks=limit_before_filter),
-    pytest.param("SELECT ck, v FROM {table} WHERE pk = 1 AND v = 3 PER PARTITION LIMIT 2 ALLOW FILTERING",
-                 marks=limit_before_filter),
-    pytest.param("SELECT ck, v FROM {table} WHERE pk = 1 AND v = 3 ORDER BY ck DESC LIMIT 2 ALLOW FILTERING",
-                 marks=limit_before_filter),
+    # The limits apply to the rows that pass the filter, not to the rows read.
+    # Reproduces SCYLLADB-5429.
+    "SELECT ck, v FROM {table} WHERE pk = 1 AND v = 3 LIMIT 2 ALLOW FILTERING",
+    "SELECT ck, v FROM {table} WHERE pk = 1 AND v = 3 PER PARTITION LIMIT 2 ALLOW FILTERING",
+    "SELECT ck, v FROM {table} WHERE pk = 1 AND v = 3 ORDER BY ck DESC LIMIT 2 ALLOW FILTERING",
+    "SELECT ck, v FROM {table} WHERE pk = 1 AND v = 3 PER PARTITION LIMIT 3 LIMIT 2 ALLOW FILTERING",
+    "SELECT ck, v FROM {table} WHERE pk = 1 AND v = 3 PER PARTITION LIMIT 2 LIMIT 3 ALLOW FILTERING",
+    "SELECT ck, v FROM {table} WHERE pk = 1 AND ck > 3 AND v = 3 LIMIT 1 ALLOW FILTERING",
+    "SELECT ck, v FROM {table} WHERE pk = 1 AND ck > 3 AND v = 3 ORDER BY ck DESC LIMIT 1 ALLOW FILTERING",
+    "SELECT ck, v FROM {table} WHERE pk = 1 AND ck NOT IN (0, 1) LIMIT 2 ALLOW FILTERING",
+    "SELECT ck, v FROM {table} WHERE pk = 1 AND s = 7 AND v = 3 LIMIT 2 ALLOW FILTERING",
+    "SELECT ck, v FROM {table} WHERE pk = 1 AND s = 7 PER PARTITION LIMIT 2 LIMIT 3 ALLOW FILTERING",
+    "SELECT ck, v FROM {table} WHERE pk = 1 AND s = 8 LIMIT 2 ALLOW FILTERING",
+    # LIMIT applies to the aggregated row, not to the rows it aggregates.
+    "SELECT count(*) FROM {table} WHERE pk = 1 AND v = 3 LIMIT 1 ALLOW FILTERING",
+    # GROUP BY: one result row per group, and LIMIT counts groups.
+    "SELECT ck, count(v) FROM {table} WHERE pk = 1 GROUP BY pk, ck",
+    "SELECT ck, count(v) FROM {table} WHERE pk = 1 GROUP BY pk, ck LIMIT 3",
+    "SELECT pk, count(v), max(v) FROM {table} WHERE pk = 1 GROUP BY pk",
+    "SELECT ck, v FROM {table} WHERE pk = 1 GROUP BY pk, ck LIMIT 3",
+    "SELECT ck, count(v) FROM {table} WHERE pk = 1 AND v = 3 GROUP BY pk, ck LIMIT 2 ALLOW FILTERING",
 ])
 def test_select(cql, tables, query):
     assert_same_result(cql, tables, query)
@@ -1050,6 +1041,76 @@ def test_result_size_limit_is_configurable(cql, large_partition_tables, order):
         with pytest.raises(NoHostAvailable, match=f"exceeds hard limit of {limit}"):
             cql.execute(SimpleStatement(query, fetch_size=10))
     assert len(list(cql.execute(SimpleStatement(query, fetch_size=10)))) == 80
+
+
+# A read that filters or aggregates pages through the partition. With pages
+# of 64 KB, the ~1.5 MB partition takes over 20 of them, and the client still
+# gets the rows an eventually consistent table returns.
+@pytest.mark.parametrize("query", [
+    "SELECT ck FROM {table} WHERE pk = 1 AND v > 0x ALLOW FILTERING",
+    "SELECT ck FROM {table} WHERE pk = 1 AND v > 0x ORDER BY ck DESC ALLOW FILTERING",
+    "SELECT ck FROM {table} WHERE pk = 1 AND v > 0x LIMIT 120 ALLOW FILTERING",
+    "SELECT count(v) FROM {table} WHERE pk = 1",
+    "SELECT ck, count(v) FROM {table} WHERE pk = 1 GROUP BY pk, ck LIMIT 120",
+])
+def test_paged_read(cql, large_partition_tables, query):
+    with config_value_context(cql, 'query_page_size_in_bytes', str(64 * 1024)):
+        assert_same_result(cql, large_partition_tables, query)
+
+
+# A read that filters stops once it has LIMIT rows that pass the filter. The
+# first 2 rows of the ~1.5 MB partition pass, so the read takes one 64 KB page
+# and stays under the 512 KB hard limit. Reproduces SCYLLADB-5429.
+def test_filter_with_limit_stops_early(cql, large_partition_tables):
+    sc_table, _ = large_partition_tables
+    limit = str(512 * 1024)
+    query = f"SELECT ck FROM {sc_table} WHERE pk = 1 AND v > 0x LIMIT 2 ALLOW FILTERING"
+    with config_value_context(cql, 'query_page_size_in_bytes', str(64 * 1024)), \
+            config_value_context(cql, 'max_memory_for_unlimited_query_soft_limit', limit), \
+            config_value_context(cql, 'max_memory_for_unlimited_query_hard_limit', limit):
+        assert [row.ck for row in cql.execute(query)] == [0, 1]
+
+
+# The hard limit bounds the bytes a read takes over all its pages: no row
+# passes the filter, so the read goes through the whole ~1.5 MB partition and
+# fails over 512 KB, although each page is only 64 KB.
+def test_paged_read_is_bounded_by_hard_limit(cql, large_partition_tables):
+    sc_table, _ = large_partition_tables
+    limit = str(512 * 1024)
+    query = f"SELECT ck FROM {sc_table} WHERE pk = 1 AND v = 0x LIMIT 2 ALLOW FILTERING"
+    with config_value_context(cql, 'query_page_size_in_bytes', str(64 * 1024)), \
+            config_value_context(cql, 'max_memory_for_unlimited_query_soft_limit', limit), \
+            config_value_context(cql, 'max_memory_for_unlimited_query_hard_limit', limit):
+        with pytest.raises(NoHostAvailable, match=f"exceeds hard limit of {limit}"):
+            cql.execute(query)
+
+
+# GROUP BY a prefix of the clustering key puts several rows into one group, so
+# LIMIT, which counts groups, has to read more rows than it returns.
+GROUP_BY_SCHEMA = "pk int, c1 int, c2 int, v int, PRIMARY KEY (pk, c1, c2)"
+
+
+@pytest.fixture(scope="module")
+def group_by_tables(cql, sc_keyspace, test_keyspace):
+    with new_test_table(cql, sc_keyspace, GROUP_BY_SCHEMA) as sc_table:
+        with new_test_table(cql, test_keyspace, GROUP_BY_SCHEMA) as ec_table:
+            for table in (sc_table, ec_table):
+                insert = cql.prepare(f"INSERT INTO {table} (pk, c1, c2, v) VALUES (1, ?, ?, ?)")
+                execute_concurrent_with_args(cql, insert, [(c1, c2, c1 + c2) for c1 in range(4) for c2 in range(3)],
+                        raise_on_first_error=True)
+            yield sc_table, ec_table
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT c1, count(*), sum(v) FROM {table} WHERE pk = 1 GROUP BY pk, c1",
+    "SELECT c1, count(*) FROM {table} WHERE pk = 1 GROUP BY pk, c1 LIMIT 2",
+    "SELECT c1, count(*) FROM {table} WHERE pk = 1 GROUP BY pk, c1 ORDER BY c1 DESC LIMIT 2",
+    "SELECT c1, c2 FROM {table} WHERE pk = 1 GROUP BY pk, c1 LIMIT 2",
+    "SELECT c1, count(*) FROM {table} WHERE pk = 1 AND c2 = 1 GROUP BY pk, c1 LIMIT 2 ALLOW FILTERING",
+    "SELECT c1, count(*) FROM {table} WHERE pk = 1 AND v > 2 GROUP BY pk, c1 LIMIT 2 ALLOW FILTERING",
+])
+def test_group_by_clustering_prefix(cql, group_by_tables, query):
+    assert_same_result(cql, group_by_tables, query)
 
 
 #############################################################################

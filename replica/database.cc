@@ -1986,7 +1986,8 @@ static db::rate_limiter::can_proceed account_singular_ranges_to_rate_limit(
 
 future<std::tuple<lw_shared_ptr<query::result>, cache_temperature>>
 database::query(schema_ptr query_schema, const query::read_command& cmd, query::result_options opts, const dht::partition_range_vector& ranges,
-                tracing::trace_state_ptr trace_state, db::timeout_clock::time_point timeout, db::per_partition_rate_limit::info rate_limit_info) {
+                tracing::trace_state_ptr trace_state, db::timeout_clock::time_point timeout, db::per_partition_rate_limit::info rate_limit_info,
+                std::optional<querier>* saved_querier) {
     column_family& cf = find_column_family(cmd.cf_id);
 
     if (account_singular_ranges_to_rate_limit(_rate_limiter, cf, ranges, _dbcfg, rate_limit_info) == db::rate_limiter::can_proceed::no) {
@@ -1997,11 +1998,12 @@ database::query(schema_ptr query_schema, const query::read_command& cmd, query::
     auto& semaphore = get_reader_concurrency_semaphore();
     auto max_result_size = cmd.max_result_size ? *cmd.max_result_size : get_query_max_result_size();
 
-    std::optional<querier> querier_opt;
+    std::optional<querier> cached_querier;
+    auto& querier_opt = saved_querier ? *saved_querier : cached_querier;
     lw_shared_ptr<query::result> result;
     std::exception_ptr ex;
 
-    if (cmd.query_uuid && !cmd.is_first_page) {
+    if (!saved_querier && cmd.query_uuid && !cmd.is_first_page) {
         querier_opt = _querier_cache.lookup_data_querier(cmd.query_uuid, *query_schema, ranges.front(), cmd.slice, semaphore, trace_state, timeout);
     }
 
@@ -2028,7 +2030,7 @@ database::query(schema_ptr query_schema, const query::read_command& cmd, query::
         }
 
         if (!f.failed()) {
-            if (cmd.query_uuid && querier_opt) {
+            if (!saved_querier && cmd.query_uuid && querier_opt) {
                 _querier_cache.insert_data_querier(cmd.query_uuid, std::move(*querier_opt), std::move(trace_state));
             }
         } else {
@@ -2038,8 +2040,9 @@ database::query(schema_ptr query_schema, const query::read_command& cmd, query::
         ex = std::current_exception();
     }
 
-    if (querier_opt) {
+    if (querier_opt && (ex || !saved_querier)) {
         co_await querier_opt->close();
+        querier_opt.reset();
     }
     if (ex) {
         ++semaphore.get_stats().total_failed_reads;
