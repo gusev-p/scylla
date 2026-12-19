@@ -55,7 +55,9 @@ mutation make_resize_marker_mutation(raft::group_id gid, shard_id shard, const r
 }
 
 class state_machine : public raft_state_machine {
-    locator::global_tablet_id _tablet;
+    // No tablet id: a resize renumbers the tablets while the group lives on. The table finds
+    // the group's data by _group_id.
+    table_id _table;
     raft::group_id _group_id;
     replica::database& _db;
     service::migration_manager& _mm;
@@ -67,7 +69,7 @@ class state_machine : public raft_state_machine {
     abort_source _as;
 
 public:
-    state_machine(locator::global_tablet_id tablet,
+    state_machine(table_id table,
         raft::group_id gid,
         replica::database& db,
         service::migration_manager& mm,
@@ -75,7 +77,7 @@ public:
         raft_groups_storage& persistence,
         raft_resize_tracker& resize_tracker,
         lw_shared_ptr<state_machine_stats> stats)
-        : _tablet(tablet)
+        : _table(table)
         , _group_id(gid)
         , _db(db)
         , _mm(mm)
@@ -86,6 +88,7 @@ public:
     {
     }
 
+private:
     // Report a batch as applied when it never will be, because its table or
     // keyspace is gone. A record is released only once its last command applies,
     // so without the report the record stays at the front of the queue for good.
@@ -110,19 +113,20 @@ public:
             } catch (...) {
                 // An abort is not a failure: the group is being torn down.
                 _as.check();
-                logger.log(log_level::warn, rate_limit, "apply(): the group0 barrier for tablet {}, group_id={} failed, retrying: {}",
-                    _tablet, _group_id, std::current_exception());
+                logger.log(log_level::warn, rate_limit, "apply(): the group0 barrier for table {}, group_id={} failed, retrying: {}",
+                    _table, _group_id, std::current_exception());
             }
             co_await backoff.retry(_as);
         }
     }
 
+public:
     future<> apply(raft::log_entry_ptr_list command) override {
         static thread_local logging::logger::rate_limit rate_limit(std::chrono::seconds(10));
         try {
             co_await utils::get_local_injector().inject("strong_consistency_state_machine_wait_before_apply", utils::wait_for_message(20min));
-            logger.trace("Tablet {}, raft group {}, applies {} entries, indexes {} to {}.",
-                _tablet, _group_id, command.size(), command.front()->idx, command.back()->idx);
+            logger.trace("Table {}, raft group {}, applies {} entries, indexes {} to {}.",
+                _table, _group_id, command.size(), command.front()->idx, command.back()->idx);
             // One store for the whole batch, so that commands written with the same
             // schema version resolve their schema only once.
             schema_store schemas(_db, _sys_ks, [this]() -> future<> {
@@ -130,7 +134,7 @@ public:
                 if (utils::get_local_injector().enter("disable_raft_drop_append_entries_for_specified_group")) {
                     utils::get_local_injector().disable("raft_drop_incoming_append_entries_for_specified_group");
                 }
-                logger.debug("apply(): waiting for the group0 barrier for tablet {}, group_id={}", _tablet, _group_id);
+                logger.debug("apply(): waiting for the group0 barrier for table {}, group_id={}", _table, _group_id);
                 co_await wait_for_group0_barrier();
             });
             // Apply the commands sequentially to preserve linearizability.
@@ -161,7 +165,7 @@ public:
                     // it invalidates the cache, so no user table can flush. Running it in `main` keeps a CPU-starved
                     // sl:default from making the stall longer.
                     co_await with_scheduling_group(default_scheduling_group(), [&] {
-                        return apply_truncate_command(_db, _tablet.table, _group_id, command[i]->idx, *tc, record,
+                        return apply_truncate_command(_db, _table, _group_id, command[i]->idx, *tc, record,
                                 _persistence.pin_raft_groups_for_apply(command[i]->idx));
                     });
                     _persistence.note_applied(command[i]->idx);
@@ -195,7 +199,7 @@ public:
             // because the state machine is created only after the table is created
             // (see `schema_applier::commit_on_shard()` and `storage_service::commit_token_metadata_change()`).
             // In this case, we should just ignore mutations without throwing an error.
-            logger.log(log_level::warn, rate_limit, "apply(): table {} was already dropped, ignoring mutations", _tablet.table);
+            logger.log(log_level::warn, rate_limit, "apply(): table {} was already dropped, ignoring mutations", _table);
             note_batch_discarded(command);
         } catch (replica::no_such_keyspace&) {
             // Thrown when DROP KEYSPACE races with the raft applier fiber.
@@ -208,7 +212,7 @@ public:
             // if the keyspace was concurrently dropped.
             // Safe to ignore: the table's raft group is about to be destroyed
             // by schedule_raft_group_deletion() anyway.
-            logger.log(log_level::warn, rate_limit, "apply(): keyspace for table {} was already dropped, ignoring mutations", _tablet.table);
+            logger.log(log_level::warn, rate_limit, "apply(): keyspace for table {} was already dropped, ignoring mutations", _table);
             note_batch_discarded(command);
         } catch (const abort_requested_exception& ex) {
             // The exception can be thrown by schema_store::resolve_and_upgrade.
@@ -234,15 +238,15 @@ public:
             // Fortunately, in strong consistency, we use the default Raft server
             // implementation, which handles abort_requested_exception thrown by
             // raft::state_machine::apply -- it will simply end the applier fiber.
-            logger.debug("apply(): execution for tablet {}, group_id={} aborted due to: {}",
-                _tablet, _group_id, ex);
+            logger.debug("apply(): execution for table {}, group_id={} aborted due to: {}",
+                _table, _group_id, ex);
             throw;
         }
          catch (...) {
             // Nested, so that the Raft server can still tell what the error is.
             std::throw_with_nested(std::runtime_error(::format(
-                "tablet {}, group id {}: error while applying mutations of entries {} to {}",
-                _tablet, _group_id, command.front()->idx, command.back()->idx)));
+                "table {}, group id {}: error while applying mutations of entries {} to {}",
+                _table, _group_id, command.front()->idx, command.back()->idx)));
         }
     }
 
@@ -361,7 +365,7 @@ future<schema_ptr> schema_store::resolve_and_upgrade(frozen_mutation& m) {
     co_return schema;
 }
 
-std::unique_ptr<raft_state_machine> make_state_machine(locator::global_tablet_id tablet,
+std::unique_ptr<raft_state_machine> make_state_machine(table_id table,
     raft::group_id gid,
     replica::database& db,
     service::migration_manager& mm,
@@ -370,7 +374,7 @@ std::unique_ptr<raft_state_machine> make_state_machine(locator::global_tablet_id
     raft_resize_tracker& resize_tracker,
     lw_shared_ptr<state_machine_stats> stats)
 {
-    return std::make_unique<state_machine>(tablet, gid, db, mm, sys_ks, persistence, resize_tracker, std::move(stats));
+    return std::make_unique<state_machine>(table, gid, db, mm, sys_ks, persistence, resize_tracker, std::move(stats));
 }
 
 future<> apply_truncate_command(replica::database& db, table_id table, raft::group_id gid,
