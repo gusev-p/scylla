@@ -569,11 +569,28 @@ api::timestamp_type table::min_memtable_timestamp() const {
         | std::views::transform(std::mem_fn(&storage_group::min_memtable_timestamp)));
 }
 
+static api::timestamp_type max_timestamp_of(const compaction_group& cg) {
+    return std::max(cg.max_seen_timestamp(), cg.max_memtable_timestamp());
+}
+
 api::timestamp_type table::get_max_timestamp() const {
     auto max_timestamp = api::missing_timestamp;
     for_each_compaction_group([&] (const compaction_group& cg) {
-        max_timestamp = std::max({max_timestamp, cg.max_seen_timestamp(), cg.max_memtable_timestamp()});
+        max_timestamp = std::max(max_timestamp, max_timestamp_of(cg));
     });
+    return max_timestamp;
+}
+
+api::timestamp_type table::get_max_timestamp_for_tablet(raft::group_id gid) const {
+    const auto cgs = compaction_groups_immediate(gid);
+    if (cgs.empty()) {
+        on_internal_error(tlogger, format("get_max_timestamp_for_tablet(): {}.{}: this shard holds no data of raft group {}",
+                schema()->ks_name(), schema()->cf_name(), gid));
+    }
+    auto max_timestamp = api::missing_timestamp;
+    for (const auto& cg : cgs) {
+        max_timestamp = std::max(max_timestamp, max_timestamp_of(*cg));
+    }
     return max_timestamp;
 }
 
@@ -2596,41 +2613,59 @@ std::optional<seal_boundaries> table::seal_boundaries_for(const dht::token_range
     return combined;
 }
 
-utils::chunked_vector<storage_group_ptr> table::storage_groups_for_raft_group(raft::group_id gid) const {
-    utils::chunked_vector<storage_group_ptr> ret;
-    if (const auto extent = _sg_manager->find_raft_group(gid)) {
-        ret.push_back(storage_groups().at(extent->tablet.value()));
-        if (extent->covers == raft_group_extent::kind::merge_pair) {
-            ret.push_back(storage_groups().at(extent->tablet.value() + 1));
-        }
+utils::small_vector<compaction_group_ptr, 3> table::compaction_groups_immediate(raft::group_id gid) const {
+    const auto extent = _sg_manager->find_raft_group(gid);
+    if (!extent) {
+        return {};
     }
-    return ret;
+    auto& sg = storage_group_for_id(extent->tablet.value());
+    using kind = raft_group_extent::kind;
+    switch (extent->covers) {
+    case kind::whole:
+        return sg.compaction_groups_immediate();
+    case kind::split_left:
+    case kind::split_right: {
+        // The children of a split are recorded in the tablet map when the split starts being
+        // finalized, which needs every replica to have split the table's storage. So the data
+        // of a child is the split-ready group of its half, and no data is left unsplit: that
+        // data would belong to both children.
+        auto cg = sg.split_ready_group(extent->covers == kind::split_left
+                ? locator::tablet_range_side::left : locator::tablet_range_side::right);
+        if (!cg || !sg.split_unready_groups_are_empty()) {
+            on_internal_error(tlogger, format("{}.{}: raft group {} is a child of the split of tablet {}, but the storage "
+                    "of the tablet is not split on this shard", _schema->ks_name(), _schema->cf_name(), gid, extent->tablet));
+        }
+        return {std::move(cg)};
+    }
+    case kind::merge_pair: {
+        auto cgs = sg.compaction_groups_immediate();
+        // The tablets of a pair being merged are co-located.
+        for (auto& cg : storage_group_for_id(extent->tablet.value() + 1).compaction_groups_immediate()) {
+            cgs.push_back(std::move(cg));
+        }
+        return cgs;
+    }
+    }
 }
 
 future<> table::rotate_memtables(raft::group_id gid) {
-    return rotate_memtables(storage_groups_for_raft_group(gid));
-}
-
-future<> table::rotate_memtables(utils::chunked_vector<storage_group_ptr> sgs) {
-    for (const auto& sg : sgs) {
-        for (auto& cg : sg->compaction_groups_immediate()) {
-            // A group whose flush gate is closed is being stopped, and its stop() has
-            // already flushed it.
-            auto flush_gate_holder = cg->flush_gate().try_hold();
-            if (!flush_gate_holder) {
-                continue;
-            }
-            auto flush = co_await begin_flush(*cg);
-            if (!flush) {
-                continue;
-            }
-            // Not waited for: the group's stop() waits for it through the flush gate, and
-            // the next flush of the table through _flush_barrier.
-            (void)complete_flush(std::move(*flush)).handle_exception(
-                    [this, flush_gate_holder = std::move(*flush_gate_holder)] (std::exception_ptr ex) {
-                tlogger.warn("Failed to flush rotated memtable of {}.{}: {}. Dropped due to shutdown", _schema->ks_name(), _schema->cf_name(), ex);
-            });
+    for (const auto& cg : compaction_groups_immediate(gid)) {
+        // A group whose flush gate is closed is being stopped, and its stop() has
+        // already flushed it.
+        auto flush_gate_holder = cg->flush_gate().try_hold();
+        if (!flush_gate_holder) {
+            continue;
         }
+        auto flush = co_await begin_flush(*cg);
+        if (!flush) {
+            continue;
+        }
+        // Not waited for: the group's stop() waits for it through the flush gate, and
+        // the next flush of the table through _flush_barrier.
+        (void)complete_flush(std::move(*flush)).handle_exception(
+                [this, flush_gate_holder = std::move(*flush_gate_holder)] (std::exception_ptr ex) {
+            tlogger.warn("Failed to flush rotated memtable of {}.{}: {}. Dropped due to shutdown", _schema->ks_name(), _schema->cf_name(), ex);
+        });
     }
 }
 
@@ -3519,10 +3554,8 @@ void table::trigger_compaction() {
 }
 
 void table::trigger_compaction(raft::group_id gid) {
-    for (const auto& sg : storage_groups_for_raft_group(gid)) {
-        for (auto& cg : sg->compaction_groups_immediate()) {
-            try_trigger_compaction(*cg);
-        }
+    for (const auto& cg : compaction_groups_immediate(gid)) {
+        try_trigger_compaction(*cg);
     }
 }
 
@@ -6086,46 +6119,6 @@ void table::do_apply(compaction_group& cg, db::rp_handle&& h, Args&&... args) {
         throw;
     }
     _stats.writes.mark(lc);
-}
-
-api::timestamp_type table::get_max_timestamp_for_tablet(raft::group_id gid) const {
-    const auto extent = _sg_manager->find_raft_group(gid);
-    if (!extent) {
-        on_internal_error(tlogger, format("get_max_timestamp_for_tablet(): {}.{}: this shard holds no data of raft group {}",
-                schema()->ks_name(), schema()->cf_name(), gid));
-    }
-    const auto& sg = storage_group_for_id(extent->tablet.value());
-    auto max_timestamp = api::missing_timestamp;
-    const auto add = [&] (const compaction_group_ptr& cg) {
-        max_timestamp = std::max({max_timestamp, cg->max_seen_timestamp(), cg->max_memtable_timestamp()});
-    };
-    using kind = raft_group_extent::kind;
-    switch (extent->covers) {
-    case kind::whole:
-        sg.for_each_compaction_group(add);
-        break;
-    case kind::split_left:
-    case kind::split_right: {
-        // The children of a split are recorded in the tablet map when the split starts being
-        // finalized, which needs every replica to have split the table's storage. So the data
-        // of a child is the split-ready group of its half, and no data is left unsplit: that
-        // data would belong to both children.
-        const auto cg = sg.split_ready_group(extent->covers == kind::split_left
-                ? locator::tablet_range_side::left : locator::tablet_range_side::right);
-        if (!cg || !sg.split_unready_groups_are_empty()) {
-            on_internal_error(tlogger, format("{}.{}: raft group {} is a child of the split of tablet {}, but the storage "
-                    "of the tablet is not split on this shard", _schema->ks_name(), _schema->cf_name(), gid, extent->tablet));
-        }
-        add(cg);
-        break;
-    }
-    case kind::merge_pair:
-        sg.for_each_compaction_group(add);
-        // The tablets of a pair being merged are co-located.
-        storage_group_for_id(extent->tablet.value() + 1).for_each_compaction_group(add);
-        break;
-    }
-    return max_timestamp;
 }
 
 // Runs func, which applies a write to the memtable of a compaction group, once

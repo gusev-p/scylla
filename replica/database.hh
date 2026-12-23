@@ -1200,13 +1200,19 @@ public:
     // is written: commitlog replay applies the group's entries in Raft log order, the truncate
     // among them, so the truncate drops again what replay applied ahead of it
     future<> truncate_tablet_locally(database& db, raft::group_id gid);
-    // Switches every compaction group of the storage groups holding the data of the given
-    // raft group to a new memtable, and flushes the old ones in the background. A flush of
-    // the table started after the returned future resolves waits for them. Does nothing if
-    // this shard holds no data of the group.
+    // Cuts the data of the given tablet raft group of a strongly consistent table: the writes
+    // applied before the call and the ones applied after it never share an sstable. Does
+    // nothing if this shard holds no data of the group.
     //
-    // Yields while a failed switch waits to be retried, so the caller must not write to
-    // the group until the future resolves, or the write may end up in an old memtable.
+    // A regular flush only promises that the writes made before it reach sstables. It may cut
+    // later than it was called, so it keeps the active memtable until it gets a flush permit,
+    // and the writes which arrive meanwhile join the same sstable. Here the place of the cut
+    // is the whole point, so the memtables are switched right away, and get their permits and
+    // are written to sstables in the background. A flush of the table started after the
+    // returned future resolves waits for them.
+    //
+    // A failed switch is retried, so the caller must not apply writes of the group until the
+    // future resolves.
     future<> rotate_memtables(raft::group_id gid);
     void set_seal_boundaries_provider(seal_boundaries_provider provider) {
         _seal_boundaries_provider = std::move(provider);
@@ -1353,8 +1359,8 @@ public:
 
     void start_compaction();
     void trigger_compaction();
-    // Of the compaction groups of the storage groups holding the data of the given raft
-    // group. Does nothing if this shard holds no data of the group.
+    // Of the compaction groups holding the data of the given raft group. Does nothing if this
+    // shard holds no data of the group.
     void trigger_compaction(raft::group_id gid);
     void try_trigger_compaction(compaction_group& cg) noexcept;
     void trigger_logstor_compaction();
@@ -1632,11 +1638,10 @@ private:
     // Writes the memtable to an sstable, retrying failures, and waits for the flushes begun
     // before this one. Fails only if the table is being stopped.
     future<> complete_flush(pending_flush flush) noexcept;
-    // The storage groups holding the data of the given tablet raft group of a strongly
-    // consistent table; none if this shard holds no data of the group. They hold more than
-    // the group's data if the group is a child of a split which is not finalized.
-    utils::chunked_vector<storage_group_ptr> storage_groups_for_raft_group(raft::group_id gid) const;
-    future<> rotate_memtables(utils::chunked_vector<storage_group_ptr> sgs);
+    // Like storage_group::compaction_groups_immediate(), for the compaction groups holding the
+    // data of the given tablet raft group of a strongly consistent table. Empty if this shard
+    // holds no data of the raft group.
+    utils::small_vector<compaction_group_ptr, 3> compaction_groups_immediate(raft::group_id gid) const;
 
     void check_valid_rp(const db::replay_position&) const;
 
