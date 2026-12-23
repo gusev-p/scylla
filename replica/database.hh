@@ -354,17 +354,6 @@ public:
         _memtables.emplace_back(new_memtable());
     }
 
-    // Builds a memtable for add_memtable(shared_memtable) and makes room for it in the list,
-    // so that adding it allocates nothing and cannot fail.
-    shared_memtable prepare_memtable() {
-        _memtables.reserve(_memtables.size() + 1);
-        return new_memtable();
-    }
-
-    void add_memtable(shared_memtable mt) noexcept {
-        _memtables.push_back(std::move(mt));
-    }
-
     bool contains(const shared_memtable& mt) const noexcept {
         return std::ranges::find(_memtables, mt) != _memtables.end();
     }
@@ -1212,10 +1201,13 @@ public:
     // among them, so the truncate drops again what replay applied ahead of it
     future<> truncate_tablet_locally(database& db, raft::group_id gid);
     // Switches every compaction group of the storage groups holding the data of the given
-    // raft group to a new memtable without yielding, and flushes the old ones in the
-    // background. A flush of the table started after the call waits for them. Does nothing
-    // if this shard holds no data of the group.
-    void rotate_memtables(raft::group_id gid);
+    // raft group to a new memtable, and flushes the old ones in the background. A flush of
+    // the table started after the returned future resolves waits for them. Does nothing if
+    // this shard holds no data of the group.
+    //
+    // Yields while a failed switch waits to be retried, so the caller must not write to
+    // the group until the future resolves, or the write may end up in an old memtable.
+    future<> rotate_memtables(raft::group_id gid);
     void set_seal_boundaries_provider(seal_boundaries_provider provider) {
         _seal_boundaries_provider = std::move(provider);
     }
@@ -1620,18 +1612,31 @@ private:
     // Runs a step of a memtable flush. Errors which may go away are retried, the others abort,
     // unless the table is being stopped.
     future<> with_flush_retry(std::function<future<>()> func);
-    // Accounts for `old` being switched out of its memtable list to be flushed.
-    // Returns the size of the flush.
-    size_t account_memtable_switch(memtable& old) noexcept;
-    void add_pending_flush(size_t memtable_size) noexcept;
-    void remove_pending_flush(size_t memtable_size) noexcept;
+    // A memtable switched out of its compaction group by begin_flush(), whose flush
+    // complete_flush() has to carry out: nothing else would flush it.
+    struct pending_flush {
+        compaction_group& cg;
+        lw_shared_ptr<memtable> old;
+        size_t memtable_size;
+        // Resolves once the flushes begun before this one have ended.
+        future<> previous_flush;
+        // Holds back the end of the flushes begun after this one.
+        utils::phased_barrier::operation op;
+        // If not set, complete_flush() gets one.
+        std::optional<flush_permit> permit;
+    };
+    // Switches the group to a new memtable, retrying failures. Returns nothing if there is
+    // nothing to flush: the active memtable is empty, or another flush switched it out
+    // while a failed attempt waited to be retried.
+    future<std::optional<pending_flush>> begin_flush(compaction_group& cg);
+    // Writes the memtable to an sstable, retrying failures, and waits for the flushes begun
+    // before this one. Fails only if the table is being stopped.
+    future<> complete_flush(pending_flush flush) noexcept;
     // The storage groups holding the data of the given tablet raft group of a strongly
     // consistent table; none if this shard holds no data of the group. They hold more than
     // the group's data if the group is a child of a split which is not finalized.
     utils::chunked_vector<storage_group_ptr> storage_groups_for_raft_group(raft::group_id gid) const;
-    void rotate_memtables(const utils::chunked_vector<storage_group_ptr>& sgs);
-    future<> flush_rotated_memtable(compaction_group& cg, gate::holder flush_gate_holder, lw_shared_ptr<memtable> old,
-            future<> previous_flush, utils::phased_barrier::operation op) noexcept;
+    future<> rotate_memtables(utils::chunked_vector<storage_group_ptr> sgs);
 
     void check_valid_rp(const db::replay_position&) const;
 

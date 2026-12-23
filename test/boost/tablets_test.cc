@@ -9129,7 +9129,7 @@ SEASTAR_TEST_CASE(test_truncate_tablet_locally_under_parked_paged_read) {
 // Rotates the memtables of one tablet of ks.cf on the shard holding it.
 static void rotate_memtables(cql_test_env& e, locator::tablet_id tid) {
     e.db().invoke_on(shard_of(e, tid), [tid] (replica::database& db) {
-        column_family_test::rotate_memtables(db.find_column_family("ks", "cf"), tid);
+        return column_family_test::rotate_memtables(db.find_column_family("ks", "cf"), tid);
     }).get();
 }
 
@@ -9309,7 +9309,7 @@ SEASTAR_TEST_CASE(test_seal_sstable_classifier) {
         };
         const auto rotate = [&] {
             e.db().invoke_on(shard, [&] (replica::database& db) {
-                db.find_column_family(table).rotate_memtables(gid);
+                return db.find_column_family(table).rotate_memtables(gid);
             }).get();
         };
         const auto compact = [&] {

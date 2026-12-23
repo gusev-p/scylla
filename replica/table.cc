@@ -2416,65 +2416,32 @@ future<> table::with_flush_retry(std::function<future<>()> func) {
     }
 }
 
-size_t table::account_memtable_switch(memtable& old) noexcept {
-    _highest_flushed_rp = std::max(_highest_flushed_rp, old.replay_position());
-    _stats.memtable_switch_count++;
-    // This will set evictable occupancy of the old memtable region to zero, so that
-    // this region is considered last for flushing by dirty_memory_manager::flush_when_needed().
-    // If we don't do that, the flusher may keep picking up this memtable list for flushing after
-    // the permit is released even though there is not much to flush in the active memtable of this list.
-    old.region().ground_evictable_occupancy();
-    return old.occupancy().total_space();
-}
-
-void table::add_pending_flush(size_t memtable_size) noexcept {
-    _stats.pending_flushes++;
-    _config.cf_stats->pending_memtables_flushes_count++;
-    _config.cf_stats->pending_memtables_flushes_bytes += memtable_size;
-}
-
-void table::remove_pending_flush(size_t memtable_size) noexcept {
-    _stats.pending_flushes--;
-    _config.cf_stats->pending_memtables_flushes_count--;
-    _config.cf_stats->pending_memtables_flushes_bytes -= memtable_size;
-}
-
-// The function never fails.
-// It either succeeds eventually after retrying or aborts.
-future<>
-table::seal_active_memtable(compaction_group& cg, flush_permit&& flush_permit) noexcept {
+future<std::optional<table::pending_flush>> table::begin_flush(compaction_group& cg) {
     auto old = cg.memtables()->back();
-    // Reset low marker for CL initiated flush here. As stated above, this function never
-    // fails, and even if it did, all we are saying is that the work of moving data from
+    // Reset low marker for CL initiated flush here. The switch below is retried until it
+    // succeeds, and even if it failed, all we are saying is that the work of moving data from
     // _lowest_rp -> wherever is now on us. In any case, actual segment release will not
-    // happen until success and the commitlog callback below
+    // happen until success and the commitlog callback in complete_flush().
     // If we are being flushed for any other reason, we still change the RP range
     // remaining unflushed in the memtable_list (to none)
     auto old_low = std::exchange(cg._lowest_rp, db::replay_position::max);
     tlogger.debug("Sealing active memtable of {}.{}, partitions: {}, occupancy: {}, low_rp: {}", _schema->ks_name(), _schema->cf_name(), old->partition_count(), old->occupancy(), old_low);
 
+    std::optional<pending_flush> flush;
     if (old->empty()) {
         tlogger.debug("Memtable is empty");
-        co_return co_await _flush_barrier.advance_and_await();
+        co_return flush;
     }
 
-    // An optional, so that it can be released before waiting for earlier flushes (see below)
-    auto permit = std::make_optional(std::move(flush_permit));
-    std::optional<utils::phased_barrier::operation> op;
-    size_t memtable_size;
-    future<> previous_flush = make_ready_future<>();
-    bool rotated = false;
-
     co_await with_flush_retry([&] {
-        tlogger.debug("seal_active_memtable: adding memtable");
+        tlogger.debug("begin_flush: adding memtable");
         utils::get_local_injector().inject("table_seal_active_memtable_add_memtable", []() {
             throw std::bad_alloc();
         });
 
-        // While a failed attempt waits to be retried, rotate_memtables() may switch
-        // the memtable, and then it flushes the memtable itself.
+        // Another flush may switch the memtable while a failed attempt waits to be
+        // retried, and then it flushes the memtable itself.
         if (cg.memtables()->back() != old) {
-            rotated = true;
             return make_ready_future<>();
         }
         utils::get_local_injector().inject("table_seal_active_memtable_start_op", []() {
@@ -2483,22 +2450,39 @@ table::seal_active_memtable(compaction_group& cg, flush_permit&& flush_permit) n
         cg.memtables()->add_memtable();
 
         // no exceptions allowed (nor expected) from this point on
-        // Joined in the step of the switch, so that the flush order is the switch order:
-        // a rotation may switch the memtable in a yield between steps.
-        previous_flush = _flush_barrier.advance_and_await();
-        op = _flush_barrier.start();
-        memtable_size = account_memtable_switch(*old);
-        add_pending_flush(memtable_size);
+        // The flush barrier is joined in the step of the switch, so that the flush order
+        // is the switch order. It is never closed, so start() doesn't throw.
+        auto previous_flush = _flush_barrier.advance_and_await();
+        auto op = _flush_barrier.start();
+
+        _highest_flushed_rp = std::max(_highest_flushed_rp, old->replay_position());
+        // This will set evictable occupancy of the old memtable region to zero, so that
+        // this region is considered last for flushing by dirty_memory_manager::flush_when_needed().
+        // If we don't do that, the flusher may keep picking up this memtable list for flushing after
+        // the permit is released even though there is not much to flush in the active memtable of this list.
+        old->region().ground_evictable_occupancy();
+        const size_t memtable_size = old->occupancy().total_space();
+        _stats.memtable_switch_count++;
+        _stats.pending_flushes++;
+        _config.cf_stats->pending_memtables_flushes_count++;
+        _config.cf_stats->pending_memtables_flushes_bytes += memtable_size;
+
+        flush.emplace(pending_flush{
+            .cg = cg,
+            .old = old,
+            .memtable_size = memtable_size,
+            .previous_flush = std::move(previous_flush),
+            .op = std::move(op),
+            .permit = std::nullopt,
+        });
         return make_ready_future<>();
     });
-    if (rotated) {
-        permit.reset();
-        co_return co_await _flush_barrier.advance_and_await();
-    }
+    co_return flush;
+}
 
-    auto undo_stats = std::make_optional(deferred_action([this, memtable_size] () noexcept {
-        remove_pending_flush(memtable_size);
-    }));
+future<> table::complete_flush(pending_flush flush) noexcept {
+    auto& cg = flush.cg;
+    auto& permit = flush.permit;
 
     auto written = co_await coroutine::as_future(with_flush_retry([&] () -> future<> {
         if (!cg.async_gate().is_closed()) {
@@ -2510,55 +2494,76 @@ table::seal_active_memtable(compaction_group& cg, flush_permit&& flush_permit) n
             // the compaction of one group: that would stop all the flushes of
             // the shard (SCYLLADB-5349). It is reacquired below.
             co_await _compaction_manager.maybe_wait_for_sstable_count_reduction(cg.view_for_unrepaired_data(), [&permit] {
-                if (permit->has_sstable_write_permit()) {
+                if (permit && permit->has_sstable_write_permit()) {
                     permit->release_sstable_write_permit();
                 }
             });
         }
-        // Reacquiring the write permit might be needed if retrying flush,
-        // or after waiting above
-        if (!permit->has_sstable_write_permit()) {
-            tlogger.debug("seal_active_memtable: reacquiring write permit");
+        if (!permit) {
+            co_await utils::get_local_injector().inject("rotated_memtable_flush_wait", utils::wait_for_message(std::chrono::minutes(5)));
+            permit = co_await _config.dirty_memory_manager->get_flush_permit();
+        } else if (!permit->has_sstable_write_permit()) {
+            // Reacquiring the write permit might be needed if retrying flush,
+            // or after waiting above
+            tlogger.debug("complete_flush: reacquiring write permit");
             utils::get_local_injector().inject("table_seal_active_memtable_reacquire_write_permit", []() {
                 throw std::bad_alloc();
             });
             *permit = co_await std::move(*permit).reacquire_sstable_write_permit();
+        }
+        // Truncate and clear() drop memtables without flushing them, while holding all flush
+        // permits. Writing out a memtable which was dropped before this flush got its permit
+        // would bring its data back.
+        if (!cg.memtables()->contains(flush.old)) {
+            co_return;
         }
         auto write_permit = permit->release_sstable_write_permit();
 
         utils::get_local_injector().inject("table_seal_active_memtable_try_flush", []() {
             throw std::system_error(ENOSPC, std::system_category(), "Injected error");
         });
-        co_await this->try_flush_memtable_to_sstable(cg, old, std::move(write_permit));
+        co_await this->try_flush_memtable_to_sstable(cg, flush.old, std::move(write_permit));
         // signal a memtable was sealed
         utils::get_local_injector().receive_message("table_seal_post_flush_waiters");
     }));
-    if (written.failed()) {
-        // An earlier rotated flush may still be waiting for a permit.
-        permit.reset();
-        co_await std::move(previous_flush);
-        co_await coroutine::return_exception_ptr(written.get_exception());
-    }
 
-    undo_stats.reset();
+    _stats.pending_flushes--;
+    _config.cf_stats->pending_memtables_flushes_count--;
+    _config.cf_stats->pending_memtables_flushes_bytes -= flush.memtable_size;
 
-    if (_commitlog) {
-        _commitlog->discard_completed_segments(_schema->id(), old->get_and_discard_rp_set());
+    if (!written.failed() && _commitlog) {
+        _commitlog->discard_completed_segments(_schema->id(), flush.old->get_and_discard_rp_set());
     }
     // This flush is done with its own work. Release the flush permit, and with
     // it one of the dirty memory manager's background flush units, before
     // waiting for the earlier flushes of the table: one of them may be waiting
-    // for the compaction of its own compaction group, and flushes of the other
-    // groups waiting for it while holding the units would stop all the flushes
-    // of the shard (SCYLLADB-5349).
+    // for a permit, or for the compaction of its own compaction group, and
+    // flushes of the other groups waiting for it while holding the units would
+    // stop all the flushes of the shard (SCYLLADB-5349).
     permit.reset();
-    co_await std::move(previous_flush);
-    // keep `op` alive until after previous_flush resolves
+    co_await std::move(flush.previous_flush);
+    co_await std::move(written);
 
     // Flushes of the group run concurrently, and a later sealed memtable may
     // land first. The watermark may only advance once every memtable sealed
     // before this one is in sstables too, which previous_flush waited for.
-    cg._highest_flushed_rp = std::max(cg._highest_flushed_rp, old->replay_position());
+    cg._highest_flushed_rp = std::max(cg._highest_flushed_rp, flush.old->replay_position());
+}
+
+// The function never fails.
+// It either succeeds eventually after retrying or aborts.
+future<>
+table::seal_active_memtable(compaction_group& cg, flush_permit&& flush_permit) noexcept {
+    // The caller's permit goes away at the first yield.
+    auto permit = std::make_optional(std::move(flush_permit));
+    auto flush = co_await begin_flush(cg);
+    if (!flush) {
+        // An earlier flush may still be waiting for a permit.
+        permit.reset();
+        co_return co_await _flush_barrier.advance_and_await();
+    }
+    flush->permit = std::move(permit);
+    co_await complete_flush(std::move(*flush));
 
     // FIXME: release commit log
     // FIXME: provide back-pressure to upper layers
@@ -2602,90 +2607,30 @@ utils::chunked_vector<storage_group_ptr> table::storage_groups_for_raft_group(ra
     return ret;
 }
 
-void table::rotate_memtables(raft::group_id gid) {
-    rotate_memtables(storage_groups_for_raft_group(gid));
+future<> table::rotate_memtables(raft::group_id gid) {
+    return rotate_memtables(storage_groups_for_raft_group(gid));
 }
 
-void table::rotate_memtables(const utils::chunked_vector<storage_group_ptr>& sgs) {
-    struct rotation {
-        compaction_group_ptr cg;
-        gate::holder flush_gate_holder;
-        shared_memtable new_memtable;
-    };
-    utils::small_vector<rotation, 3> rotations;
+future<> table::rotate_memtables(utils::chunked_vector<storage_group_ptr> sgs) {
     for (const auto& sg : sgs) {
         for (auto& cg : sg->compaction_groups_immediate()) {
-            if (cg->memtables()->back()->empty()) {
-                continue;
-            }
             // A group whose flush gate is closed is being stopped, and its stop() has
             // already flushed it.
             auto flush_gate_holder = cg->flush_gate().try_hold();
             if (!flush_gate_holder) {
                 continue;
             }
-            rotations.push_back(rotation{cg, std::move(*flush_gate_holder), cg->memtables()->prepare_memtable()});
-        }
-    }
-
-    // no exceptions allowed (nor expected) from this point on
-    [&] () noexcept {
-        for (auto& [cg, flush_gate_holder, new_memtable] : rotations) {
-            auto old = cg->memtables()->back();
-            cg->_lowest_rp = db::replay_position::max;
-            cg->memtables()->add_memtable(std::move(new_memtable));
-            // Joins the flush order at the switch like seal_active_memtable(); the permit
-            // comes later. _flush_barrier is never closed, so start() doesn't throw.
-            auto previous_flush = _flush_barrier.advance_and_await();
-            // Not waited for: it is noexcept, the group's stop() waits for it through the
-            // flush gate, and the next flush of the table through _flush_barrier.
-            (void)flush_rotated_memtable(*cg, std::move(flush_gate_holder), std::move(old), std::move(previous_flush), _flush_barrier.start());
-        }
-    }();
-}
-
-future<> table::flush_rotated_memtable(compaction_group& cg, gate::holder flush_gate_holder, lw_shared_ptr<memtable> old,
-        future<> previous_flush, utils::phased_barrier::operation op) noexcept {
-    auto memtable_size = account_memtable_switch(*old);
-    add_pending_flush(memtable_size);
-    auto undo_stats = deferred_action([this, memtable_size] () noexcept {
-        remove_pending_flush(memtable_size);
-    });
-    std::exception_ptr ex;
-    try {
-        co_await utils::get_local_injector().inject("rotated_memtable_flush_wait", utils::wait_for_message(std::chrono::minutes(5)));
-        auto permit = co_await _config.dirty_memory_manager->get_flush_permit();
-        // Truncate and clear() drop memtables without flushing them, while holding all flush
-        // permits. Writing out a memtable which was dropped while its flush waited for a permit
-        // would bring its data back.
-        if (cg.memtables()->contains(old)) {
-            co_await with_flush_retry([&] () -> future<> {
-                if (!permit.has_sstable_write_permit()) {
-                    permit = co_await std::move(permit).reacquire_sstable_write_permit();
-                }
-                co_await try_flush_memtable_to_sstable(cg, old, permit.release_sstable_write_permit());
-            });
-            if (_commitlog) {
-                _commitlog->discard_completed_segments(_schema->id(), old->get_and_discard_rp_set());
+            auto flush = co_await begin_flush(*cg);
+            if (!flush) {
+                continue;
             }
+            // Not waited for: the group's stop() waits for it through the flush gate, and
+            // the next flush of the table through _flush_barrier.
+            (void)complete_flush(std::move(*flush)).handle_exception(
+                    [this, flush_gate_holder = std::move(*flush_gate_holder)] (std::exception_ptr ex) {
+                tlogger.warn("Failed to flush rotated memtable of {}.{}: {}. Dropped due to shutdown", _schema->ks_name(), _schema->cf_name(), ex);
+            });
         }
-    } catch (...) {
-        ex = std::current_exception();
-    }
-    if (ex) {
-        // Nothing flushes a memtable left behind but rotated, so like seal_active_memtable(),
-        // give up only on shutdown, and otherwise rely on the commitlog to replay it.
-        if (!_async_gate.is_closed() && !try_catch<gate_closed_exception>(ex)) {
-            tlogger.error("Failed to flush rotated memtable of {}.{}: {}. Aborting, at {}",
-                    _schema->ks_name(), _schema->cf_name(), ex, current_backtrace());
-            std::abort();
-        }
-        tlogger.warn("Failed to flush rotated memtable of {}.{}: {}. Dropped due to shutdown", _schema->ks_name(), _schema->cf_name(), ex);
-    }
-    co_await std::move(previous_flush);
-    if (!ex) {
-        // As in seal_active_memtable(): every memtable sealed before this one is in sstables too.
-        cg._highest_flushed_rp = std::max(cg._highest_flushed_rp, old->replay_position());
     }
 }
 

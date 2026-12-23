@@ -360,11 +360,11 @@ const raft_replay_consumer::hosted_group* raft_replay_consumer::find_hosted_grou
     return it == _hosted_groups.end() ? nullptr : &it->second;
 }
 
-void raft_replay_consumer::cut_at_seals_before(raft::group_id group_id, group_state& group, raft::index_t idx) {
+future<> raft_replay_consumer::cut_at_seals_before(raft::group_id group_id, group_state& group, raft::index_t idx) {
     const auto newest_seal = group.ledger.newest_seal_before(idx);
     // One cut covers all the seals passed since the last one, as no data lies between them.
     if (newest_seal > group.cut_to) {
-        _db.find_column_family(group.table).rotate_memtables(group_id);
+        co_await _db.find_column_family(group.table).rotate_memtables(group_id);
         group.cut_to = newest_seal;
     }
 }
@@ -393,7 +393,7 @@ future<> raft_replay_consumer::apply_committed(raft::group_id group_id, group_st
     if (!std::holds_alternative<raft::command>(entry->data)) {
         co_return;
     }
-    cut_at_seals_before(group_id, group, entry->idx);
+    co_await cut_at_seals_before(group_id, group, entry->idx);
     // No write below carries a segment reference: every memtable is flushed before
     // the replayed segments are deleted.
     auto cmd = detail::deserialize_raft_command(entry);
@@ -536,7 +536,7 @@ future<recovered_raft_logs> raft_replay_consumer::finalize() {
         const raft::index_t floor = std::max(group.commit_idx, group.row_idx);
         co_await apply_buffered(group_id, group, floor);
         // The cut at a seal is made by the first entry past it, which the log may lack.
-        cut_at_seals_before(group_id, group, raft::index_t{std::numeric_limits<uint64_t>::max()});
+        co_await cut_at_seals_before(group_id, group, raft::index_t{std::numeric_limits<uint64_t>::max()});
 
         // Raft gets what is left as its log, which must continue right after what
         // is accounted for: the row's index, or the last entry applied. A gap there

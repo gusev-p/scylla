@@ -123,7 +123,7 @@ private:
     future<> apply_seal(raft_seal s) {
         // Also for a seal skipped below: the writes applied again after a restart
         // must not mix both sides of it in one memtable.
-        _db.find_column_family(_table).rotate_memtables(_group_id);
+        co_await _db.find_column_family(_table).rotate_memtables(_group_id);
         auto m = _persistence.seal_mutation(s);
         if (!m) {
             co_return;

@@ -324,7 +324,7 @@ private:
     schema_store _schemas;
 
     // Cuts the tablet's memtables at the newest seal below `idx`, unless already cut there.
-    void cut_at_seals_before(raft::group_id group_id, group_state& group, raft::index_t idx);
+    future<> cut_at_seals_before(raft::group_id group_id, group_state& group, raft::index_t idx);
 
     // Apply one committed entry: a write to its table's memtable, a resize marker,
     // a seal or a promote to the group's row in system.raft_groups, a truncate to the tablet. A
