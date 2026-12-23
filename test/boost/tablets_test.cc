@@ -9126,41 +9126,76 @@ SEASTAR_TEST_CASE(test_truncate_tablet_locally_under_parked_paged_read) {
     }, tablet_cql_test_config());
 }
 
-// Rotates the memtables of one tablet of ks.cf on the shard holding it.
-static void rotate_memtables(cql_test_env& e, locator::tablet_id tid) {
-    e.db().invoke_on(shard_of(e, tid), [tid] (replica::database& db) {
-        return column_family_test::rotate_memtables(db.find_column_family("ks", "cf"), tid);
+// The only tablet of sc_ks.cf, a strongly consistent table.
+struct strongly_consistent_tablet {
+    table_id table;
+    shard_id shard;
+    raft::group_id gid;
+};
+
+// Regular compaction is off, so that a test can count the sstables.
+static strongly_consistent_tablet create_strongly_consistent_tablet(cql_test_env& e) {
+    e.execute_cql("create keyspace sc_ks with replication = {'class': 'NetworkTopologyStrategy',"
+                  " 'replication_factor': 1} and tablets = {'initial': 1} and consistency = 'global'").get();
+    e.execute_cql("create table sc_ks.cf (pk int, ck int, v int, primary key (pk, ck))"
+                  " with compaction = {'class': 'NullCompactionStrategy'}").get();
+    const auto table = e.local_db().find_schema("sc_ks", "cf")->id();
+    const auto& tmap = e.local_db().get_token_metadata().tablets().get_tablet_map(table);
+    const auto tablet = tmap.first_tablet();
+    return {
+        .table = table,
+        .shard = tmap.get_tablet_info(tablet).replicas[0].shard,
+        .gid = tmap.get_tablet_raft_info(tablet).group_id,
+    };
+}
+
+static shared_ptr<cql_transport::messages::result_message> execute_quorum(cql_test_env& e, const sstring& query) {
+    return e.execute_cql(query, std::make_unique<cql3::query_options>(db::consistency_level::QUORUM,
+            std::vector<cql3::raw_value>{})).get();
+}
+
+// Writes rows [from, to) of partition 0 of sc_ks.cf, and waits until they are applied.
+static void write_strongly_consistent_rows(cql_test_env& e, int from, int to) {
+    for (int ck = from; ck < to; ck++) {
+        execute_quorum(e, format("insert into sc_ks.cf (pk, ck, v) values (0, {}, 1)", ck));
+    }
+    // A write returns once its raft entry is committed, which may be before it is
+    // applied. A QUORUM read does a read barrier, which waits for that.
+    execute_quorum(e, "select v from sc_ks.cf where pk = 0");
+}
+
+static void rotate_memtables(cql_test_env& e, const strongly_consistent_tablet& tablet) {
+    e.db().invoke_on(tablet.shard, [&tablet] (replica::database& db) {
+        return db.find_column_family(tablet.table).rotate_memtables(tablet.gid);
     }).get();
 }
 
 // Writes from before and after rotate_memtables() never end up in one sstable.
 SEASTAR_TEST_CASE(test_rotate_memtables_cuts_tablet) {
     return do_with_cql_env_thread([](cql_test_env& e) {
-        e.execute_cql("create table ks.cf (pk int, ck int, v int, primary key (pk, ck)) with compaction = {'class': 'NullCompactionStrategy'}").get();
-        const auto tid = tablet_of(e, 0);
-        const auto owner = shard_of(e, tid);
+        const auto tablet = create_strongly_consistent_tablet(e);
 
-        for (int ck = 0; ck < 10; ck++) {
-            e.execute_cql(format("insert into ks.cf (pk, ck, v) values (0, {}, 1) using timestamp 1", ck)).get();
-        }
-        rotate_memtables(e, tid);
-        for (int ck = 10; ck < 20; ck++) {
-            e.execute_cql(format("insert into ks.cf (pk, ck, v) values (0, {}, 2) using timestamp 3", ck)).get();
-        }
+        write_strongly_consistent_rows(e, 0, 10);
+        rotate_memtables(e, tablet);
+        write_strongly_consistent_rows(e, 10, 20);
         // Waits for the flush of the rotated memtable too.
-        replica::database::flush_table_on_all_shards(e.db(), "ks", "cf").get();
+        replica::database::flush_table_on_all_shards(e.db(), "sc_ks", "cf").get();
 
-        auto sstable_count = e.db().invoke_on(owner, [] (replica::database& db) {
-            auto ssts = db.find_column_family("ks", "cf").get_sstables();
-            for (auto& sst : *ssts) {
+        // The [min, max] timestamps of the sstables, oldest first.
+        const auto ranges = e.db().invoke_on(tablet.shard, [&] (replica::database& db) {
+            std::vector<std::pair<api::timestamp_type, api::timestamp_type>> ranges;
+            for (const auto& sst : *db.find_column_family(tablet.table).get_sstables()) {
                 const auto& stats = sst->get_stats_metadata();
-                BOOST_REQUIRE(stats.max_timestamp < 2 || stats.min_timestamp > 2);
+                ranges.emplace_back(stats.min_timestamp, stats.max_timestamp);
             }
-            return ssts->size();
+            std::ranges::sort(ranges);
+            return ranges;
         }).get();
-        BOOST_REQUIRE_EQUAL(sstable_count, 2);
-        assert_that(e.execute_cql("select * from ks.cf where pk = 0").get()).is_rows().with_size(20);
-    }, tablet_cql_test_config());
+        BOOST_REQUIRE_EQUAL(ranges.size(), 2);
+        // The timestamps of the group's writes grow in the order of its log.
+        BOOST_REQUIRE_LT(ranges[0].second, ranges[1].first);
+        assert_that(execute_quorum(e, "select * from sc_ks.cf where pk = 0")).is_rows().with_size(20);
+    }, strongly_consistent_tablet_cql_test_config());
 }
 
 // A rotated memtable dropped by a truncate while its flush waits must not be written out,
@@ -9171,44 +9206,44 @@ SEASTAR_TEST_CASE(test_rotate_memtables_then_truncate) {
         fmt::print("Skipping test as it depends on error injection. Please run in mode where it's enabled (debug,dev).\n");
         return;
 #endif
-        e.execute_cql("create table ks.cf (pk int, ck int, v int, primary key (pk, ck))").get();
-        const auto tid = tablet_of(e, 0);
-        const auto owner = shard_of(e, tid);
+        const auto tablet = create_strongly_consistent_tablet(e);
         constexpr auto pause = "rotated_memtable_flush_wait";
 
-        write_partition(e, 0, 10, 1);
-        smp::submit_to(owner, [] { utils::get_local_injector().enable(pause); }).get();
-        rotate_memtables(e, tid);
+        write_strongly_consistent_rows(e, 0, 10);
+        smp::submit_to(tablet.shard, [] { utils::get_local_injector().enable(pause); }).get();
+        rotate_memtables(e, tablet);
         BOOST_REQUIRE(eventually_true([&] {
-            return smp::submit_to(owner, [] { return utils::get_local_injector().waiters(pause) > 0; }).get();
+            return smp::submit_to(tablet.shard, [] { return utils::get_local_injector().waiters(pause) > 0; }).get();
         }));
 
         constexpr auto truncate_pause = "truncate_tablet_locally_before_clear";
-        smp::submit_to(owner, [] { utils::get_local_injector().enable(truncate_pause); }).get();
-        auto truncate = truncate_tablet_locally(e, tid);
+        smp::submit_to(tablet.shard, [] { utils::get_local_injector().enable(truncate_pause); }).get();
+        auto truncate = e.db().invoke_on(tablet.shard, [&tablet] (replica::database& db) {
+            return db.find_column_family(tablet.table).truncate_tablet_locally(db, tablet.gid);
+        });
         BOOST_REQUIRE(eventually_true([&] {
-            return smp::submit_to(owner, [] { return utils::get_local_injector().waiters(truncate_pause) > 0; }).get();
+            return smp::submit_to(tablet.shard, [] { return utils::get_local_injector().waiters(truncate_pause) > 0; }).get();
         }));
-        smp::submit_to(owner, [] {
+        smp::submit_to(tablet.shard, [] {
             utils::get_local_injector().receive_message(pause);
             utils::get_local_injector().disable(pause);
         }).get();
         // Waits for the flush of the rotated memtable, which runs while the dropped memtable
         // still holds its data.
-        replica::database::flush_table_on_all_shards(e.db(), "ks", "cf").get();
-        smp::submit_to(owner, [] {
+        replica::database::flush_table_on_all_shards(e.db(), "sc_ks", "cf").get();
+        smp::submit_to(tablet.shard, [] {
             utils::get_local_injector().receive_message(truncate_pause);
             utils::get_local_injector().disable(truncate_pause);
         }).get();
         truncate.get();
 
-        e.execute_cql("insert into ks.cf (pk, ck, v) values (0, 100, 2)").get();
+        write_strongly_consistent_rows(e, 100, 101);
         // Waits for the flush of the rotated memtable too.
-        replica::database::flush_table_on_all_shards(e.db(), "ks", "cf").get();
-        assert_that(e.execute_cql("select ck, v from ks.cf where pk = 0").get()).is_rows().with_rows({
-            {int32_type->decompose(100), int32_type->decompose(2)},
+        replica::database::flush_table_on_all_shards(e.db(), "sc_ks", "cf").get();
+        assert_that(execute_quorum(e, "select ck, v from sc_ks.cf where pk = 0")).is_rows().with_rows({
+            {int32_type->decompose(100), int32_type->decompose(1)},
         });
-    }, tablet_cql_test_config());
+    }, strongly_consistent_tablet_cql_test_config());
 }
 
 // The flushed position of a tablet does not pass a rotated memtable while its flush
@@ -9219,43 +9254,41 @@ SEASTAR_TEST_CASE(test_rotate_memtables_keeps_flushed_position_behind) {
         fmt::print("Skipping test as it depends on error injection. Please run in mode where it's enabled (debug,dev).\n");
         return;
 #endif
-        e.execute_cql("create table ks.cf (pk int, ck int, v int, primary key (pk, ck)) with compaction = {'class': 'NullCompactionStrategy'}").get();
-        const auto tid = tablet_of(e, 0);
-        const auto owner = shard_of(e, tid);
+        const auto tablet = create_strongly_consistent_tablet(e);
         constexpr auto pause = "rotated_memtable_flush_wait";
         const auto flushed_position = [&] {
-            return e.db().invoke_on(owner, [tid] (replica::database& db) {
-                auto& t = db.find_column_family("ks", "cf");
-                return t.highest_flushed_replay_position(db.get_token_metadata().tablets().get_tablet_map(t.schema()->id()).get_token_range(tid));
+            return e.db().invoke_on(tablet.shard, [&tablet] (replica::database& db) {
+                // The table has one tablet.
+                return db.find_column_family(tablet.table).highest_flushed_replay_position(dht::token_range::make_open_ended_both_sides());
             }).get();
         };
         const auto sstable_count = [&] {
-            return e.db().invoke_on(owner, [] (replica::database& db) {
-                return db.find_column_family("ks", "cf").get_sstables()->size();
+            return e.db().invoke_on(tablet.shard, [&tablet] (replica::database& db) {
+                return db.find_column_family(tablet.table).get_sstables()->size();
             }).get();
         };
 
-        write_partition(e, 0, 10, 1);
-        smp::submit_to(owner, [] { utils::get_local_injector().enable(pause); }).get();
-        rotate_memtables(e, tid);
+        write_strongly_consistent_rows(e, 0, 10);
+        smp::submit_to(tablet.shard, [] { utils::get_local_injector().enable(pause); }).get();
+        rotate_memtables(e, tablet);
         BOOST_REQUIRE(eventually_true([&] {
-            return smp::submit_to(owner, [] { return utils::get_local_injector().waiters(pause) > 0; }).get();
+            return smp::submit_to(tablet.shard, [] { return utils::get_local_injector().waiters(pause) > 0; }).get();
         }));
 
-        write_partition(e, 1, 10, 1);
+        write_strongly_consistent_rows(e, 10, 20);
         // Flushes the newer memtable, then waits for the rotated one.
-        auto flush = replica::database::flush_table_on_all_shards(e.db(), "ks", "cf");
+        auto flush = replica::database::flush_table_on_all_shards(e.db(), "sc_ks", "cf");
         BOOST_REQUIRE(eventually_true([&] { return sstable_count() == 1; }));
         BOOST_REQUIRE(flushed_position() == db::replay_position());
 
-        smp::submit_to(owner, [] {
+        smp::submit_to(tablet.shard, [] {
             utils::get_local_injector().receive_message(pause);
             utils::get_local_injector().disable(pause);
         }).get();
         flush.get();
         BOOST_REQUIRE_EQUAL(sstable_count(), 2);
         BOOST_REQUIRE(flushed_position() != db::replay_position());
-    }, tablet_cql_test_config());
+    }, strongly_consistent_tablet_cql_test_config());
 }
 
 // The sstables of a strongly consistent tablet are classified by its seals: compaction
@@ -9264,12 +9297,6 @@ SEASTAR_TEST_CASE(test_rotate_memtables_keeps_flushed_position_behind) {
 // The seal proposer is held back, so the test stands in a provider which pretends the seals
 // are at the max timestamps of chosen sstables.
 SEASTAR_TEST_CASE(test_seal_sstable_classifier) {
-    cql_test_config cfg = tablet_cql_test_config();
-    cfg.db_config->experimental_features(
-        {db::experimental_features_t::feature::STRONGLY_CONSISTENT_TABLES},
-        db::config::config_source::CommandLine
-    );
-
     return do_with_cql_env_thread([] (cql_test_env& e) {
 #ifndef SCYLLA_ENABLE_ERROR_INJECTION
         fmt::print("Skipping test as it depends on error injection. Please run in mode where it's enabled (debug,dev).\n");
@@ -9284,34 +9311,10 @@ SEASTAR_TEST_CASE(test_seal_sstable_classifier) {
             smp::invoke_on_all([&] { utils::get_local_injector().disable(seal_interval); }).get();
         });
 
-        e.execute_cql("create keyspace sc_ks with replication = {'class': 'NetworkTopologyStrategy',"
-                      " 'replication_factor': 1} and tablets = {'initial': 1} and consistency = 'global'").get();
-        e.execute_cql("create table sc_ks.cf (pk int, ck int, v int, primary key (pk, ck))"
-                      " with compaction = {'class': 'NullCompactionStrategy'}").get();
+        const auto tablet = create_strongly_consistent_tablet(e);
+        const auto table = tablet.table;
+        const auto shard = tablet.shard;
 
-        const auto table = e.local_db().find_schema("sc_ks", "cf")->id();
-        const auto& tmap = e.local_db().get_token_metadata().tablets().get_tablet_map(table);
-        const auto tablet = tmap.first_tablet();
-        const auto shard = tmap.get_tablet_info(tablet).replicas[0].shard;
-        const auto gid = tmap.get_tablet_raft_info(tablet).group_id;
-
-        const auto write_rows = [&] (int from, int to) {
-            for (int ck = from; ck < to; ck++) {
-                e.execute_cql(format("insert into sc_ks.cf (pk, ck, v) values (0, {}, 1)", ck),
-                        std::make_unique<cql3::query_options>(db::consistency_level::QUORUM,
-                                std::vector<cql3::raw_value>{})).get();
-            }
-            // A write returns once its raft entry is committed, which may be before it is
-            // applied. A QUORUM read does a read barrier, which waits for that.
-            e.execute_cql("select v from sc_ks.cf where pk = 0",
-                    std::make_unique<cql3::query_options>(db::consistency_level::QUORUM,
-                            std::vector<cql3::raw_value>{})).get();
-        };
-        const auto rotate = [&] {
-            e.db().invoke_on(shard, [&] (replica::database& db) {
-                return db.find_column_family(table).rotate_memtables(gid);
-            }).get();
-        };
         const auto compact = [&] {
             e.db().invoke_on(shard, [&] (replica::database& db) {
                 return db.find_column_family(table).compact_all_sstables(tasks::make_empty_task_info());
@@ -9346,9 +9349,9 @@ SEASTAR_TEST_CASE(test_seal_sstable_classifier) {
             }).get();
         };
 
-        write_rows(0, 10);
-        rotate();
-        write_rows(10, 20);
+        write_strongly_consistent_rows(e, 0, 10);
+        rotate_memtables(e, tablet);
+        write_strongly_consistent_rows(e, 10, 20);
         replica::database::flush_table_on_all_shards(e.db(), "sc_ks", "cf").get();
         BOOST_REQUIRE_EQUAL(max_timestamps().size(), 2);
 
@@ -9358,9 +9361,9 @@ SEASTAR_TEST_CASE(test_seal_sstable_classifier) {
 
         // Five more sstables, six with the merged one.
         for (int i = 2; i < 7; i++) {
-            write_rows(i * 10, (i + 1) * 10);
+            write_strongly_consistent_rows(e, i * 10, (i + 1) * 10);
             if (i < 6) {
-                rotate();
+                rotate_memtables(e, tablet);
             }
         }
         replica::database::flush_table_on_all_shards(e.db(), "sc_ks", "cf").get();
@@ -9386,7 +9389,7 @@ SEASTAR_TEST_CASE(test_seal_sstable_classifier) {
         pretend_seals(cuts[5] + 1, cuts[5] + 1);
         compact();
         BOOST_REQUIRE(max_timestamps() == (std::vector{cuts[5]}));
-    }, cfg);
+    }, strongly_consistent_tablet_cql_test_config());
 }
 
 // Tombstone GC of a strongly consistent table runs in repair mode, where the promoted seal
