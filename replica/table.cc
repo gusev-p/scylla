@@ -2487,41 +2487,27 @@ future<std::optional<table::pending_flush>> table::begin_flush(compaction_group&
         flush.emplace(pending_flush{
             .cg = cg,
             .old = old,
-            .memtable_size = memtable_size,
             .previous_flush = std::move(previous_flush),
             .op = std::move(op),
-            .permit = std::nullopt,
+            .undo_stats = defer(noncopyable_function<void() noexcept>([this, memtable_size] () noexcept {
+                _stats.pending_flushes--;
+                _config.cf_stats->pending_memtables_flushes_count--;
+                _config.cf_stats->pending_memtables_flushes_bytes -= memtable_size;
+            })),
         });
         return make_ready_future<>();
     });
     co_return flush;
 }
 
-future<> table::complete_flush(pending_flush flush) noexcept {
+future<> table::complete_flush(pending_flush flush, flush_permit flush_permit) noexcept {
     auto& cg = flush.cg;
-    auto& permit = flush.permit;
+    // An optional, so that it can be released before waiting for the earlier flushes.
+    auto permit = std::make_optional(std::move(flush_permit));
 
     auto written = co_await coroutine::as_future(with_flush_retry([&] () -> future<> {
-        if (!cg.async_gate().is_closed()) {
-            // Computing the next compaction of the group may take a while,
-            // so do it in the memtable scheduling group, like the flush itself.
-            co_await coroutine::switch_to(_config.memtable_scheduling_group);
-            // The sstable write permit is shared by all the tables of the
-            // dirty memory manager, so it must not be held while waiting for
-            // the compaction of one group: that would stop all the flushes of
-            // the shard (SCYLLADB-5349). It is reacquired below.
-            co_await _compaction_manager.maybe_wait_for_sstable_count_reduction(cg.view_for_unrepaired_data(), [&permit] {
-                if (permit && permit->has_sstable_write_permit()) {
-                    permit->release_sstable_write_permit();
-                }
-            });
-        }
-        if (!permit) {
-            co_await utils::get_local_injector().inject("rotated_memtable_flush_wait", utils::wait_for_message(std::chrono::minutes(5)));
-            permit = co_await _config.dirty_memory_manager->get_flush_permit();
-        } else if (!permit->has_sstable_write_permit()) {
-            // Reacquiring the write permit might be needed if retrying flush,
-            // or after waiting above
+        if (!permit->has_sstable_write_permit()) {
+            // Released by the wait for compaction, or by a failed attempt to write.
             tlogger.debug("complete_flush: reacquiring write permit");
             utils::get_local_injector().inject("table_seal_active_memtable_reacquire_write_permit", []() {
                 throw std::bad_alloc();
@@ -2544,9 +2530,7 @@ future<> table::complete_flush(pending_flush flush) noexcept {
         utils::get_local_injector().receive_message("table_seal_post_flush_waiters");
     }));
 
-    _stats.pending_flushes--;
-    _config.cf_stats->pending_memtables_flushes_count--;
-    _config.cf_stats->pending_memtables_flushes_bytes -= flush.memtable_size;
+    flush.undo_stats.reset();
 
     if (!written.failed() && _commitlog) {
         _commitlog->discard_completed_segments(_schema->id(), flush.old->get_and_discard_rp_set());
@@ -2579,8 +2563,24 @@ table::seal_active_memtable(compaction_group& cg, flush_permit&& flush_permit) n
         permit.reset();
         co_return co_await _flush_barrier.advance_and_await();
     }
-    flush->permit = std::move(permit);
-    co_await complete_flush(std::move(*flush));
+    co_await with_flush_retry([&] () -> future<> {
+        if (cg.async_gate().is_closed()) {
+            co_return;
+        }
+        // Computing the next compaction of the group may take a while,
+        // so do it in the memtable scheduling group, like the flush itself.
+        co_await coroutine::switch_to(_config.memtable_scheduling_group);
+        // The sstable write permit is shared by all the tables of the
+        // dirty memory manager, so it must not be held while waiting for
+        // the compaction of one group: that would stop all the flushes of
+        // the shard (SCYLLADB-5349). complete_flush() reacquires it.
+        co_await _compaction_manager.maybe_wait_for_sstable_count_reduction(cg.view_for_unrepaired_data(), [&permit] {
+            if (permit->has_sstable_write_permit()) {
+                permit->release_sstable_write_permit();
+            }
+        });
+    });
+    co_await complete_flush(std::move(*flush), std::move(*permit));
 
     // FIXME: release commit log
     // FIXME: provide back-pressure to upper layers
@@ -2662,10 +2662,21 @@ future<> table::rotate_memtables(raft::group_id gid) {
         }
         // Not waited for: the group's stop() waits for it through the flush gate, and
         // the next flush of the table through _flush_barrier.
-        (void)complete_flush(std::move(*flush)).handle_exception(
-                [this, flush_gate_holder = std::move(*flush_gate_holder)] (std::exception_ptr ex) {
-            tlogger.warn("Failed to flush rotated memtable of {}.{}: {}. Dropped due to shutdown", _schema->ks_name(), _schema->cf_name(), ex);
-        });
+        (void)[this, flush = std::move(*flush), flush_gate_holder = std::move(*flush_gate_holder)] (this auto) -> future<> {
+            try {
+                std::optional<flush_permit> permit;
+                co_await with_flush_retry([&] () -> future<> {
+                    co_await utils::get_local_injector().inject("rotated_memtable_flush_wait", utils::wait_for_message(std::chrono::minutes(5)));
+                    permit = co_await _config.dirty_memory_manager->get_flush_permit();
+                });
+                // Doesn't wait for compaction to catch up, unlike a regular flush: that wait limits the
+                // number of sstables above the newest seal, and this one lands below it.
+                co_await complete_flush(std::move(flush), std::move(*permit));
+            } catch (...) {
+                tlogger.warn("Failed to flush rotated memtable of {}.{}: {}. Dropped due to shutdown",
+                        _schema->ks_name(), _schema->cf_name(), std::current_exception());
+            }
+        }();
     }
 }
 

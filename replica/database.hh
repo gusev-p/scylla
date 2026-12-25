@@ -50,6 +50,7 @@
 #include "compaction/compaction_descriptor.hh"
 #include "utils/estimated_histogram.hh"
 #include <seastar/core/metrics_registration.hh>
+#include <seastar/util/defer.hh>
 #include "db/view/view_stats.hh"
 #include "db/view/view_update_backlog.hh"
 #include "db/view/row_locking.hh"
@@ -1623,13 +1624,13 @@ private:
     struct pending_flush {
         compaction_group& cg;
         lw_shared_ptr<memtable> old;
-        size_t memtable_size;
         // Resolves once the flushes begun before this one have ended.
         future<> previous_flush;
         // Holds back the end of the flushes begun after this one.
         utils::phased_barrier::operation op;
-        // If not set, complete_flush() gets one.
-        std::optional<flush_permit> permit;
+        // Takes the flush out of the pending flushes in the stats. Reset once the memtable is
+        // written, or destroyed with a flush which is given up on shutdown.
+        std::optional<deferred_action<noncopyable_function<void() noexcept>>> undo_stats;
     };
     // Switches the group to a new memtable, retrying failures. Returns nothing if there is
     // nothing to flush: the active memtable is empty, or another flush switched it out
@@ -1637,7 +1638,7 @@ private:
     future<std::optional<pending_flush>> begin_flush(compaction_group& cg);
     // Writes the memtable to an sstable, retrying failures, and waits for the flushes begun
     // before this one. Fails only if the table is being stopped.
-    future<> complete_flush(pending_flush flush) noexcept;
+    future<> complete_flush(pending_flush flush, flush_permit permit) noexcept;
     // Like storage_group::compaction_groups_immediate(), for the compaction groups holding the
     // data of the given tablet raft group of a strongly consistent table. Empty if this shard
     // holds no data of the raft group.
