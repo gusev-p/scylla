@@ -13,6 +13,9 @@
 #include "tracing/trace_state.hh"
 
 #include "test/lib/cql_test_env.hh"
+#include "test/lib/eventually.hh"
+#include "cql3/result_set.hh"
+#include "transport/messages/result_message.hh"
 
 BOOST_AUTO_TEST_SUITE(tracing_test)
 
@@ -57,6 +60,51 @@ SEASTAR_TEST_CASE(tracing_respect_events) {
         BOOST_CHECK(tracing::make_trace_info(trace_state2) != std::nullopt);
 
         return make_ready_future<>();
+    });
+}
+
+// Events recorded before tracing::start() must reach the tables once it is called.
+SEASTAR_TEST_CASE(tracing_records_events_before_start) {
+    return do_with_cql_env_thread([](cql_test_env& env) {
+        sharded<tracing::tracing>& tracing = tracing::tracing::tracing_instance();
+        tracing.start(sstring("trace_keyspace_helper")).get();
+        auto stop = defer([&tracing] noexcept { tracing.stop().get(); });
+
+        tracing::trace_state_props_set trace_props;
+        trace_props.set(tracing::trace_state_props::full_tracing);
+        trace_props.set(tracing::trace_state_props::write_on_close);
+        auto trace_state = tracing.local().create_session(tracing::trace_type::QUERY, trace_props);
+        BOOST_REQUIRE(trace_state);
+        const auto session_id = trace_state->session_id();
+        tracing::begin(trace_state, "begin", gms::inet_address());
+        tracing::trace(trace_state, "recorded before start");
+        trace_state = nullptr;
+
+        tracing.invoke_on_all(&tracing::tracing::start, std::ref(env.qp()), std::ref(env.migration_manager())).get();
+
+        const auto query = format("SELECT activity FROM system_traces.events WHERE session_id = {}", session_id);
+        BOOST_REQUIRE(eventually_true([&] {
+            auto msg = env.execute_cql(query).get();
+            auto rows = dynamic_pointer_cast<cql_transport::messages::result_message::rows>(msg);
+            return rows && rows->rs().result_set().rows().size() == 1;
+        }));
+    });
+}
+
+// The records kept for a start() that never comes must not block stop().
+SEASTAR_TEST_CASE(tracing_stops_without_start) {
+    return do_with_cql_env_thread([](cql_test_env& env) {
+        sharded<tracing::tracing>& tracing = tracing::tracing::tracing_instance();
+        tracing.start(sstring("trace_keyspace_helper")).get();
+
+        tracing::trace_state_props_set trace_props;
+        trace_props.set(tracing::trace_state_props::full_tracing);
+        auto trace_state = tracing.local().create_session(tracing::trace_type::QUERY, trace_props);
+        tracing::begin(trace_state, "begin", gms::inet_address());
+        tracing::trace(trace_state, "never written");
+        trace_state = nullptr;
+
+        tracing.stop().get();
     });
 }
 

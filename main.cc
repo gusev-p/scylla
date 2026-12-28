@@ -2656,6 +2656,10 @@ To start the scylla server proper, simply invoke as: scylla server (or just scyl
             });
 
             if (cfg->maintenance_mode()) {
+                // The tracing tables can't be written in this mode. Without this, sessions would
+                // be created and their records kept in memory until the shutdown.
+                tracing.invoke_on_all(&tracing::tracing::shutdown).get();
+
                 // Notify maintenance auth service that maintenance mode is starting
                 maintenance_auth_service.invoke_on_all([](auth::service& svc) {
                     auth::set_maintenance_mode(svc);

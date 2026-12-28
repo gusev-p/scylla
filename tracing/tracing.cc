@@ -34,6 +34,13 @@ tracing::tracing(sstring tracing_backend_helper_class_name)
         , _gen(std::random_device()())
         , _slow_query_duration_threshold(default_slow_query_duraion_threshold)
         , _slow_query_record_ttl(default_slow_query_record_ttl) {
+    if (_tracing_backend_helper_class_name == "trace_keyspace_helper") {
+        _tracing_backend_helper_ptr = std::make_unique<trace_keyspace_helper>(*this);
+    } else {
+        tracing_logger.error("Can't create tracing backend helper {}: not supported", _tracing_backend_helper_class_name);
+        throw std::invalid_argument(seastar::format("Tracing backend helper {} is not supported", _tracing_backend_helper_class_name));
+    }
+
     namespace sm = seastar::metrics;
 
     _metrics.add_group("tracing", {
@@ -130,15 +137,8 @@ trace_state_ptr tracing::create_session(const trace_info& secondary_session_info
 }
 
 future<> tracing::start(cql3::query_processor& qp, service::migration_manager& mm) {
-    if (_tracing_backend_helper_class_name == "trace_keyspace_helper") {
-        _tracing_backend_helper_ptr = std::make_unique<trace_keyspace_helper>(*this);
-    } else {
-        tracing_logger.error("Can't create tracing backend helper {}: not supported", _tracing_backend_helper_class_name);
-        throw std::invalid_argument(seastar::format("Tracing backend helper {} is not supported", _tracing_backend_helper_class_name));
-    }
-
     co_await _tracing_backend_helper_ptr->start(qp, mm);
-    _down = false;
+    _backend_started = true;
     _write_timer.arm(write_period);
 }
 
@@ -159,6 +159,12 @@ future<> tracing::shutdown() {
 
     tracing_logger.info("Asked to shut down");
     write_pending_records();
+    if (!_backend_started) {
+        // The records hold references to this service, and stop() waits for all of them.
+        stats.dropped_records += _pending_for_write_records_count;
+        _pending_for_write_records_count = 0;
+        _pending_for_write_records_bulk.clear();
+    }
     _down = true;
     _write_timer.cancel();
     co_await _tracing_backend_helper_ptr->shutdown();
