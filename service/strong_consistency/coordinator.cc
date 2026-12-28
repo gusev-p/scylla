@@ -763,6 +763,7 @@ auto coordinator::mutate(schema_ptr schema,
         // still wins on the cells they share. Such a history is not
         // linearizable.
         write_mutation write {
+            .trace_info = tracing::make_trace_info(trace_state),
             .mutation{mutation_gen(ts_with_term->timestamp)}
         };
         logger.trace("mutate(): add_entry({}), {}",
