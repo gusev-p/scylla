@@ -307,6 +307,17 @@ std::unordered_map<raft::group_id, raft_replay_consumer::hosted_group> build_hos
             "Recovering means restoring the segment files that held them, or rebuilding this "
             "replica once they are gone for good", group_id, from, to));
 }
+
+// Joins the session of a write found in the commitlog, if the request was made with
+// tracing on. A session that only looks for slow queries is not joined: it counts the time
+// from the start of the request, before the restart, so every replayed write would be
+// recorded as slow.
+tracing::trace_state_ptr join_trace_session_on_replay(const std::optional<tracing::trace_info>& info) {
+    if (!info || !info->state_props.contains(tracing::trace_state_props::full_tracing)) {
+        return nullptr;
+    }
+    return detail::join_trace_session(info);
+}
 } // anonymous namespace
 
 struct raft_replay_consumer::group_state {
@@ -401,9 +412,13 @@ future<> raft_replay_consumer::apply_committed(raft::group_id group_id, group_st
         auto m = make_resize_marker_mutation(group_id, this_shard_id(), *marker);
         co_await _db.apply_in_memory(m, m.schema()->table(), db::rp_handle(), db::no_timeout);
     } else if (auto* write = std::get_if<write_mutation>(&cmd.change)) {
-        auto schema = co_await _schemas.resolve_and_upgrade(write->mutation, nullptr);
+        const auto trace_state = join_trace_session_on_replay(write->trace_info);
+        tracing::trace(trace_state, "Commitlog replay: applying committed raft entry {} of group {}, term {}",
+                entry->idx, group_id, entry->term);
+        auto schema = co_await _schemas.resolve_and_upgrade(write->mutation, trace_state);
         co_await _db.apply_in_memory(write->mutation, std::move(schema), db::rp_handle(), db::no_timeout,
                 db::noop_large_data_guardrail::instance());
+        tracing::trace(trace_state, "Commitlog replay: the mutation was applied to the memtable");
     } else {
         // The same code the state machine runs, against this pass's copy of the
         // truncate record. It drops the writes applied above, like the truncate did
@@ -554,6 +569,13 @@ future<recovered_raft_logs> raft_replay_consumer::finalize() {
         // the entries it copies, and it only replaces them with themselves.
         raft::log_entry_ptr_list tail(std::make_move_iterator(group.buf.begin()),
                 std::make_move_iterator(group.buf.end()));
+        for (const auto& entry : tail) {
+            if (const auto* cmd = std::get_if<raft::command>(&entry->data)) {
+                tracing::trace(join_trace_session_on_replay(detail::read_trace_info(*cmd)),
+                        "Commitlog replay: raft entry {} of group {}, term {}, is not known to be committed, returning it to the raft log",
+                        entry->idx, group_id, entry->term);
+            }
+        }
         auto ref = co_await write_raft_batch(*new_commitlog_ptr, raft_groups_id, group_id, floor, tail);
         logs.emplace(group_id, recovered_raft_log{
             .ref = rp_holder(std::move(ref)),
