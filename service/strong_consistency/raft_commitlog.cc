@@ -156,10 +156,26 @@ future<> raft_commitlog::store_log_entries(const std::vector<raft::log_entry_ptr
     if (entries.empty()) {
         co_return;
     }
+    // Stays empty, and allocates nothing, unless the batch holds a traced write.
+    std::vector<tracing::trace_state_ptr> trace_states;
+    for (const auto& entry : entries) {
+        const auto* cmd = std::get_if<raft::command>(&entry->data);
+        if (!cmd) {
+            continue;
+        }
+        if (auto trace_state = detail::join_trace_session(detail::read_trace_info(*cmd))) {
+            tracing::trace(trace_state, "Writing raft entry {} of group {}, term {}, to the commitlog in a batch of {} entries",
+                    entry->idx, _group_id, entry->term, entries.size());
+            trace_states.push_back(std::move(trace_state));
+        }
+    }
     auto handle = co_await write_raft_batch(_commit_log, _raft_groups_table_id, _group_id, commit_idx, entries);
     // No preemption from here on: a release between the write and the accounting
     // would see a queue that does not hold the batch yet.
     account_batch(_segment_queue, std::move(handle), entries);
+    for (const auto& trace_state : trace_states) {
+        tracing::trace(trace_state, "The raft entry was persisted in the commitlog");
+    }
     logger.trace("store_log_entries: group_id={}, entries=[{}, {}], segments={}",
             _group_id, entries.front()->idx, entries.back()->idx,
             _segment_queue.size());

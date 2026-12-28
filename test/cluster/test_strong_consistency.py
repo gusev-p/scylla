@@ -880,6 +880,44 @@ async def test_forward_cql_prepared_with_bound_values(manager: ScyllaClusterMana
                 logger.info(f"Trace event: {event.description}")
                 assert "Prepared statement not found on target" not in event.description
 
+async def wait_for_trace_events(cql, session_id, expected: set[tuple[str, str]],
+                                consistency_level=ConsistencyLevel.ALL, timeout: float = 60):
+    """Wait until the session has, for each (source, text) in `expected`, an event from
+    `source` whose description contains `text`. The driver's get_query_trace() is not
+    enough here: replicas add events after the request's row appears in
+    system_traces.sessions, which is what the driver waits for."""
+    query = SimpleStatement(f"SELECT source, activity FROM system_traces.events WHERE session_id = {session_id}",
+                            consistency_level=consistency_level)
+
+    async def all_present():
+        events = [(str(row.source), row.activity) for row in await cql.run_async(query)]
+        missing = {(source, text) for source, text in expected
+                   if not any(source == s and text in activity for s, activity in events)}
+        logger.info(f"Session {session_id}: {len(events)} events, still missing {missing}")
+        return None if missing else True
+    await wait_for(all_present, time.time() + timeout, label=f"trace events of session {session_id}")
+
+
+async def test_write_is_traced_on_all_replicas(manager: ScyllaClusterManager):
+    """
+    Verify that the trace of a strongly consistent write has events from every replica,
+    for both the write of the raft entry to the commitlog and its apply.
+    """
+    servers = await manager.servers_add(3, cmdline=DEFAULT_CMDLINE, auto_rack_dc='dc1')
+    (cql, hosts) = await manager.get_ready_cql(servers)
+
+    ks_opts = ("WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3}"
+               " AND tablets = {'initial': 1} AND consistency = 'global'")
+    async with new_test_keyspace(manager, ks_opts) as ks:
+        async with new_test_table(manager, ks, "pk int PRIMARY KEY, v int") as table:
+            result = await asyncio.to_thread(cql.execute, f"INSERT INTO {table} (pk, v) VALUES (0, 0)", trace=True)
+            session_id = result.response_future.get_query_trace_ids()[0]
+            await wait_for_trace_events(cql, session_id, {
+                (s.ip_addr, text) for s in servers for text in (
+                    "The raft entry was persisted in the commitlog",
+                    "The mutation was applied to the memtable")})
+
+
 async def test_forward_cql_cache_invalidation(manager: ScyllaClusterManager):
     """
     Test that cql forwarding works after invalidation of prepared statement cache on schema changes.
