@@ -4318,14 +4318,16 @@ async def test_write_paused_across_leadership_change(manager: ScyllaClusterManag
                                       from_mark=mark, timeout=60)
 
             # Assert that no forwarding to a different node took place
-            # and everything was executed within the coordinator
+            # and everything was executed within the coordinator. The other
+            # replica is in the trace too: it persists and applies the entry.
             # Trace events are written at CL=ANY, so right after the query only one
             # replica of system_traces may have them. Read them at CL=ALL: the
             # driver's default CL=LOCAL_ONE may read a replica that doesn't have
             # them yet, and see no events.
             trace = paused_write_result.response_future.get_query_trace(query_cl=ConsistencyLevel.ALL)
-            sources = frozenset(event.source for event in trace.events)
-            assert sources == frozenset([leader_server.ip_addr])
+            assert not [event.description for event in trace.events
+                        if "Forwarding CQL request" in event.description
+                        or "Handling forwarded CQL request" in event.description]
 
 
 async def test_forwarding_to_leader_with_disabled_cql(manager: ScyllaClusterManager):
