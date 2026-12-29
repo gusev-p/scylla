@@ -80,14 +80,18 @@ public:
 
 class test_env_compaction_manager {
     tasks::task_manager _tm;
-    compaction::compaction_manager _cm;
+    // Has an instance only on shard 0. It's sharded, because compaction_manager uses container().
+    sharded<compaction::compaction_manager> _cm;
 
 public:
-    test_env_compaction_manager()
-        : _cm(_tm, compaction::compaction_manager::for_testing_tag{})
-    {}
+    // Must run in a thread on shard 0.
+    test_env_compaction_manager() {
+        _cm.start_single(std::ref(_tm), compaction::compaction_manager::for_testing_tag{}).get();
+    }
 
-    compaction::compaction_manager& get_compaction_manager() { return _cm; }
+    future<> stop() { return _cm.stop(); }
+
+    compaction::compaction_manager& get_compaction_manager() { return _cm.local(); }
 
     void propagate_replacement(compaction::compaction_group_view& table_s, const std::vector<shared_sstable>& removed, const std::vector<shared_sstable>& added);
 

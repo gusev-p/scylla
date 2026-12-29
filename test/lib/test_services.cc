@@ -293,7 +293,7 @@ void test_env::maybe_start_compaction_manager(bool enable) {
 future<> test_env::stop() {
     if (_impl->cmgr) {
         // Handles a manager which was never enabled, or which the test already stopped, too.
-        co_await _impl->cmgr->get_compaction_manager().stop();
+        co_await _impl->cmgr->stop();
     }
     co_await _impl->mgr.close();
     co_await _impl->semaphore.stop();
@@ -570,12 +570,12 @@ future<shared_sstable> test_env::reusable_sst(schema_ptr schema, sstring dir, ss
 }
 
 void test_env_compaction_manager::propagate_replacement(compaction::compaction_group_view& table_s, const std::vector<shared_sstable>& removed, const std::vector<shared_sstable>& added) {
-    _cm.propagate_replacement(table_s, removed, added);
+    _cm.local().propagate_replacement(table_s, removed, added);
 }
 
 // Test version of compaction_manager::perform_compaction<>()
 future<> test_env_compaction_manager::perform_compaction(shared_ptr<compaction::compaction_task_executor> task) {
-    _cm._tasks.push_back(*task);
+    _cm.local()._tasks.push_back(*task);
     auto unregister_task = defer([task] {
         if (!task->is_linked()) {
             testlog.error("compaction_manager_test: deregister_compaction uuid={}: task not found", task->compaction_data().compaction_uuid);
@@ -587,7 +587,7 @@ future<> test_env_compaction_manager::perform_compaction(shared_ptr<compaction::
 }
 
 bool test_env_compaction_manager::is_compaction_state_gate_closed(compaction::compaction_group_view& table_s) {
-    return _cm.get_compaction_state(&table_s).gate.is_closed();
+    return _cm.local().get_compaction_state(&table_s).gate.is_closed();
 }
 
 }
