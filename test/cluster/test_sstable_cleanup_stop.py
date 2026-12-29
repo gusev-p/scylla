@@ -44,6 +44,9 @@ async def test_cleanup_stop(manager: ManagerClient):
 
         await check(keys)
 
+        # The new node takes a part of the token ranges, so cleanup has something to remove on the first one.
+        await manager.server_add(cmdline=cmdline)
+
         s0_log = await manager.server_open_log(servers[0].server_id)
         s0_mark = await s0_log.mark()
 

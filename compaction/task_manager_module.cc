@@ -65,8 +65,10 @@ collect_all_shared_sstables(sharded<sstables::sstable_directory>& dir, sharded<r
         auto shared_sstables = d.retrieve_shared_sstables();
         sstables::sstable_directory::sstable_open_info_vector need_cleanup;
         if (sorted_owned_ranges_ptr) {
+            auto& semaphore = db.local().find_column_family(ks_name, table_name).compaction_concurrency_semaphore();
             co_await d.filter_sstables([&] (sstables::shared_sstable sst) -> future<bool> {
-                if (needs_cleanup(sst, *sorted_owned_ranges_ptr)) {
+                auto permit = semaphore.make_tracking_only_permit(sst->get_schema(), "needs_cleanup", db::no_timeout, {});
+                if (co_await needs_cleanup(sst, *sorted_owned_ranges_ptr, std::move(permit))) {
                     need_cleanup.push_back(co_await sst->get_open_info());
                     co_return false;
                 }

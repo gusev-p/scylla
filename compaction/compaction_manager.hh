@@ -365,7 +365,7 @@ private:
     future<> try_perform_cleanup(owned_ranges_ptr sorted_owned_ranges, compaction::compaction_group_view& t, tasks::task_info info);
 
     // Add sst to or remove it from the respective compaction_state.sstables_requiring_cleanup set.
-    bool update_sstable_cleanup_state(compaction_group_view& t, const sstables::shared_sstable& sst, const dht::token_range_vector& sorted_owned_ranges);
+    future<bool> update_sstable_cleanup_state(compaction_group_view& t, const sstables::shared_sstable& sst, const dht::token_range_vector& sorted_owned_ranges);
 
     future<> on_compaction_completion(compaction_group_view& t, compaction_completion_desc desc, sstables::offstrategy offstrategy);
 public:
@@ -683,7 +683,9 @@ struct fmt::formatter<compaction::compaction_task_executor> {
 
 namespace compaction {
 
-bool needs_cleanup(const sstables::shared_sstable& sst, const dht::token_range_vector& owned_ranges);
+// Checks whether the sstable has at least one partition outside of the owned ranges.
+// Seeks to the gaps between the owned ranges using the index, stops at the first partition found.
+future<bool> needs_cleanup(sstables::shared_sstable sst, const dht::token_range_vector& sorted_owned_ranges, reader_permit permit);
 
 // Return all sstables but those that are off-strategy like the ones in maintenance set and staging dir.
 future<std::vector<sstables::shared_sstable>> in_strategy_sstables(compaction::compaction_group_view& table_s);
